@@ -1,0 +1,10 @@
+# 빌드 컨텍스트 최소화 — venv 는 수백 MB 라 안 걸러내면 빌드가 크게 느려진다.
+venv/
+__pycache__/
+*.pyc
+
+# 키가 이미지 레이어에 굽히지 않도록. 런타임에 compose 의 env_file 로만 주입한다.
+.env
+
+README.md
+*.sh

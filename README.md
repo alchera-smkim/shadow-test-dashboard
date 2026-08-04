@@ -1,0 +1,272 @@
+# EKYC S3 저장된 셀피 이미지 백업
+
+S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내려받아 복호화 저장한다.
+국가과제 딥페이크 검증 데이터셋 확보용. 앱 소스/배포와 무관한 **독립 도구**이고 DB는 안 쓴다(S3만).
+
+> ⚠️ **개인정보**: 얼굴 생체정보 **평문**이 로컬에 쌓인다. 
+> id_card=신분증 원본은 목적 초과·주민번호 포함이라 수집 대상에서 제외.
+
+## 구성
+
+```
+[로컬 PC]  C:\S3_download\tool
+  docker compose up -d
+        │
+        ▼
+  컨테이너(kyc-image-backup) — APScheduler 로 매일 03:00 KST 실행
+        │  backup_images.py  ──(AWS 키)──>  S3 (useb-kyc-files-prd)
+        ▼
+  C:\S3_download\download\{날짜}.zip   ← 복호화 이미지를 날짜별 zip(무압축)으로 보관
+```
+
+스케줄은 **컨테이너 안**에 있다(`--schedule 03:00` → APScheduler). OS 작업 스케줄러나
+cron 을 쓰지 않으므로, 다른 환경으로 옮겨도 `.env` 와 volume 경로만 맞추면 그대로 돈다.
+
+**zip 이지만 압축은 안 한다(STORE)** — JPEG는 이미 압축본이라 이득이 없고, 묶기만 하면 빠르다.
+크기는 원본과 같고 탐색기에서 더블클릭하면 폴더처럼 열린다.
+
+### 폴더 구조
+
+```
+C:\S3_download\
+├── tool\                     ← 도구 (이 폴더만 다른 환경으로 복사하면 됨)
+│   ├── backup_images.py      본체. 1회 실행 배치 + --schedule 상주 모드
+│   ├── Dockerfile            python:3.12-slim + requirements
+│   ├── docker-compose.yml    실행 방식(스케줄·마운트·TZ) 정의
+│   ├── requirements.txt      boto3, pycryptodome, APScheduler
+│   ├── .dockerignore         빌드 컨텍스트에서 venv/.env 제외
+│   ├── .env                  ★ 실제 키/설정 (커밋·공유 금지)
+│   └── README.md             이 문서
+└── download\                 ← 데이터 (영구 보관, 컨테이너에 /out 으로 마운트)
+    ├── {날짜}.zip            그날 새로 받은 이미지 (무압축 zip, 안에 {prefix}/파일명)
+    ├── {날짜}_manifest_*.csv 실행별 감사로그
+    └── .downloaded_keys.txt  중복방지 인덱스 (지우면 전량 재다운로드)
+```
+
+`backup_images.py` 는 **자기 옆의 `.env`** 를 읽으므로 둘은 항상 같은 폴더에 둔다.
+
+## .env 설정값
+
+```
+AWS_BUCKET_NAME=useb-kyc-files-prd
+AWS_REGION=ap-northeast-2
+AWS_ACCESS_KEY=...            # 프로덕션 버킷 접근 키
+AWS_SECRET_KEY=...
+DB_HEX_SECRET_KEY=...         # ★ 런타임 "평문" 복호화 키 (.env 원본값 아님)
+PREFIXES=id_crop,selfie,liveness           # 얼굴류만 (id_card=신분증 원본은 수집 안 함)
+RETENTION_DAYS=0                           # 보관기간(일). 0=파기 안 함. 아래 "보관기간 파기" 참고
+```
+
+**`OUT_DIR` 은 `.env` 에 두지 않는다.** 저장 경로는 `docker-compose.yml` 한 군데서만 정한다
+(`environment: OUT_DIR: /out` + `volumes: ../download:/out`). 두 군데 있으면 어느 게 진짜인지
+헷갈린다. 어디에도 없으면 스크립트가 바로 죽는다 — 조용히 엉뚱한 폴더에 쌓이는 것보다 낫다.
+
+- **`DB_HEX_SECRET_KEY`**: 서버 `.env` 의 값은 부트스트랩 AES256으로 재암호화돼 있어 그대로 못 쓴다 →
+  **런타임 평문**을 넣어야 함(Secrets Manager 또는 `SECRET_KEY` 로 복호화해 취득).
+- **`.env` 에는 비밀만** 둔다. `TZ` 와 스케줄 시각은 `docker-compose.yml` 에 있다.
+  이렇게 나눠야 compose/Dockerfile 만 다른 환경으로 복사하고 `.env` 는 그 환경 것으로 새로 쓸 수 있다.
+
+## 세팅 (1회)
+
+Docker Desktop 이 설치돼 있어야 한다.
+
+```powershell
+cd C:\S3_download\tool
+# .env 편집 (위 설정값)
+docker compose build
+```
+
+빌드 시 `401 Unauthorized` 가 나면 만료된 Docker Hub 자격증명 때문이다. `docker logout` 후 재시도.
+(공개 이미지라 로그인은 필요 없다.)
+
+### ★ S3 접근 테스트 (제일 먼저)
+
+로컬 PC가 프로덕션 버킷에 닿는지 확인 — **이게 안 되면 이 구성 자체가 불가**:
+
+```powershell
+docker compose run --rm backup --prefixes selfie --limit 3 --dry-run
+```
+
+- **요약에 숫자 뜨면** → 접근 OK. 마운트·`.env` 주입까지 한 번에 검증된 것.
+- **AccessDenied / 타임아웃** → 버킷이 서버 IP/VPC 로 제한된 것 → 서버 경유 구성으로 가야 함.
+
+## 실행
+
+```powershell
+docker compose up -d          # 상주 시작 (매일 03:00 KST)
+docker compose logs -f        # 로그 확인
+docker compose down           # 중지
+```
+
+`docker compose up -d` 직후 로그에 `[schedule] 매일 03:00 (KST) 실행 대기` 가 찍히면 정상이다.
+
+### 수동 1회 실행
+
+`docker compose run` 에 인자를 주면 compose 의 `command`(`--schedule 03:00`)가 대체되어
+스케줄 없이 한 번만 돌고 끝난다.
+
+```powershell
+docker compose run --rm backup                      # .env 의 PREFIXES 전량, 1회
+docker compose run --rm backup --prefixes selfie    # 특정 prefix 만
+docker compose run --rm backup --limit 5            # 소량 테스트
+docker compose run --rm backup --dry-run            # 대상만 나열
+```
+
+### 스케줄 시각 변경
+
+`docker-compose.yml` 의 `command` 를 고치고 `docker compose up -d` 로 재생성.
+
+```yaml
+command: ["--schedule", "03:00"]
+```
+
+S3 삭제 경계가 매일 **09:00 KST**(=00:00 UTC)라 **그 전에** 돌기만 하면 된다. 03:00 이면 6시간 여유.
+
+## 전제: PC 가 03:00 에 깨어 있어야 함
+
+S3 는 이미지를 24~48h 안에 지운다. **PC 가 자거나 꺼져 있던 날은 그날 이미지 영구 손실**이다.
+그래서 절전을 끈다(관리자 PowerShell):
+
+```powershell
+powercfg /change standby-timeout-ac 0     # 절전 안 함 (AC)
+powercfg /change standby-timeout-dc 0     # 절전 안 함 (배터리)
+powercfg /change hibernate-timeout-ac 0   # 최대 절전 안 함
+powercfg /change hibernate-timeout-dc 0
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0   # 덮개 닫아도 안 잠
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setactive SCHEME_CURRENT        # ← 위 두 줄을 적용시킴. 빠뜨리면 안 먹음
+```
+
+확인: `powercfg /query SCHEME_CURRENT SUB_SLEEP` → `STANDBYIDLE` 의 AC/DC 가 `0x00000000` 이면 OK.
+
+**화면 잠금은 그대로 둬도 된다.** 잠금 = 로그인된 상태에서 화면만 가린 것이라 컨테이너는 계속 돈다.
+이 PC 엔 AWS 프로덕션 키와 생체정보 평문이 있으므로 잠금 암호는 반드시 유지할 것.
+
+| PC 상태 | 컨테이너 |
+|---|---|
+| 켜짐 + 잠금 (암호 있음) | ✅ 정상 |
+| 절전 | ❌ → 위 설정으로 절전 자체를 없앰 |
+| **재부팅 후 로그인 화면** | ❌ **안 돎** (아래 참고) |
+
+### 재부팅된 날만 수동으로
+
+**Docker Desktop 은 로그온한 사용자 세션에서만 돈다.** 밤중에 Windows Update 등으로 재부팅되면
+로그인 전까지 컨테이너가 안 뜬다. Docker Desktop 설정에서 "Start Docker Desktop when you log in"
+을 켜두면 로그인 시 `restart: unless-stopped` 로 알아서 복구되지만, **그날 03:00 은 이미 지난 뒤**다.
+
+→ **`download\` 에 오늘 날짜 zip 이 있는지 보고, 없으면 수동 1회 실행.**
+09:00 KST 전이면 그날 것도 건진다. Windows 업데이트는 대개 매월 둘째 화요일(한국은 수요일 새벽) 즈음.
+
+> Windows 자동 로그온을 걸면 이 갭이 사라지지만, **걸지 말 것.** 이 노트북엔 AWS 프로덕션 키·
+> 복호화 키·생체정보 평문이 있어서, 자동 로그온은 물리적으로 노트북을 얻은 사람에게 그 전부를
+> 암호 없이 내주는 것과 같다. 월 1회 수동 실행이 훨씬 싸다.
+
+## 동작
+
+- **저장: `download/{YYYY-MM-DD}.zip`** — 그날 **새로 받은 것만**, zip 1개로 묶어 저장.
+  zip 안 구조는 `{prefix}/{S3키}.jpg` (확장자는 매직바이트 자동 판별).
+  - 같은 날 다시 실행하면 그날 zip 에 **새 것만 추가**(append).
+  - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{prefix}/...`
+- `download/{날짜}_manifest_{시각}.csv` — 실행별 감사로그(zip 밖이라 열지 않고 확인 가능).
+- `download/.downloaded_keys.txt` — 다운로드 인덱스. 이미 받은 S3 키는 스킵(중복 방지).
+  **지우면 전량 재다운로드** (디스크 주의).
+- 중단해도 안전: 재실행하면 인덱스 기준으로 **이어받음**.
+
+### 스케줄 동작 (APScheduler)
+
+`--schedule HH:MM` 을 주면 `BlockingScheduler` + `CronTrigger` 로 매일 그 시각에 실행한다.
+시각 기준은 프로세스의 로컬 타임존 = compose 의 `TZ: Asia/Seoul`. (**`TZ` 가 빠지면 UTC 로 해석되어
+3시간 어긋난다.** Dockerfile 이 `tzdata` 를 까는 이유도 이것.)
+
+| 설정 | 값 | 이유 |
+|---|---|---|
+| `max_instances` | 1 | 앞 실행이 안 끝났으면 겹쳐 안 돌림 |
+| `coalesce` | True | 밀린 실행이 여러 건이어도 한 번만 |
+| `misfire_grace_time` | 3600 | 1시간까지는 늦게라도 실행 (09:00 경계 이전) |
+
+APScheduler 는 상주 모드에서만 지연 import 되므로, **1회 실행은 APScheduler 없이도 돈다.**
+
+## prefix = 다운로드 대상 필터
+
+S3 엔 폴더가 없고 키 이름이 `id_card/xxx.jpg`, `selfie/xxx.jpg` 식이다.
+`--prefixes id_card` = "`id_card/` 로 시작하는 객체만 목록 뽑아 받아라".
+
+| prefix | 내용 | 수집 |
+|---|---|---|
+| `id_card` | 신분증 전면·원본·후면 (주민번호 포함) | ❌ **제외** — 목적 초과·용량 큼 |
+| `id_crop` | 신분증에서 잘라낸 얼굴 | ✅ |
+| `selfie` | 실시간 셀피 | ✅ |
+| `liveness` | liveness 4프레임 zip | ✅ |
+
+## 옵션 (CLI 가 .env 보다 우선)
+
+| 옵션 | 설명 |
+|------|------|
+| `--schedule HH:MM` | 매일 그 시각에 실행하며 상주. 미지정 시 1회 실행 후 종료 |
+| `--retention-days N` | 실행 후 N일 초과분 파기. **0=파기 안 함(기본)** |
+| `--prefixes` | 대상 prefix |
+| `--limit N` | 처리 개수 제한(테스트용) |
+| `--run-tag` | 저장 이름(기본 오늘 날짜) |
+| `--since / --until` | S3 LastModified 기간 필터 |
+| `--keep-encrypted` | 복호화 안 하고 암호화 원본(.enc) 저장 |
+| `--no-archive` | zip 으로 안 묶고 낱개 파일로 저장 |
+| `--dry-run` | 대상만 나열 |
+| `--env-file` | 로드할 env 파일 경로 (기본: 스크립트 옆 `.env`) |
+
+## 복호화 방식 (파이썬 재현)
+
+S3 객체 = `IV(16바이트) || AES-CBC(PKCS5) 암호문`, 키 = plaintext `DB_HEX_SECRET_KEY` 의 UTF-8 바이트.
+
+```python
+from Crypto.Cipher import AES; from Crypto.Util.Padding import unpad
+def dec(blob, key): return unpad(AES.new(key.encode(), AES.MODE_CBC, blob[:16]).decrypt(blob[16:]), 16)
+```
+
+검증: zip 안 파일을 이미지 뷰어로 열어본다. 안 열리면 **평문 키가 아닌 것**.
+
+## 다른 환경으로 옮기기
+
+`tool/` 폴더를 복사하고 두 가지만 맞추면 된다.
+
+1. `.env` 를 그 환경 것으로 새로 작성 (키는 복사하지 말 것)
+2. `docker-compose.yml` 의 volume 경로를 그 환경의 저장 위치로 수정
+
+리눅스 서버라면 절전·로그온 세션 개념이 없으므로 위의 "전제"와 "재부팅된 날" 항목이 전부 무의미해진다.
+`docker compose up -d` 하나로 끝.
+
+## 보관기간 파기 (개인정보 최소보관)
+
+`--retention-days N` (또는 `.env` 의 `RETENTION_DAYS`) 을 주면 **매 실행 끝에** `OUT_DIR` 에서
+N일 초과된 산출물을 지운다. **기본값 0 = 파기 안 함** — 데이터를 지우는 기능이라 opt-in 이다.
+
+```yaml
+# docker-compose.yml — 30일 보관
+command: ["--schedule", "03:00", "--retention-days", "30"]
+```
+
+- **기준은 파일 mtime 이 아니라 이름의 날짜**(`{YYYY-MM-DD}.zip`). zip 은 같은 날 재실행 시
+  append 되어 mtime 이 갱신되므로 수집일과 어긋난다.
+- 대상: `{날짜}.zip`, `{날짜}_manifest_*.csv`, `{날짜}/`(--no-archive 산출물).
+- **안 지우는 것**: `.downloaded_keys.txt`(지우면 전량 재다운로드), 커스텀 `--run-tag` 산출물
+  (보관기간을 판단할 근거가 없음).
+- `--dry-run` 과 함께 주면 삭제 대상만 나열하고 실제로 안 지운다. **먼저 이걸로 확인할 것.**
+- 다운로드가 실패한 실행에서도 파기는 돈다 — 보관기간은 수집 성공 여부와 무관한 요건이다.
+
+```powershell
+docker compose run --rm backup --retention-days 30 --dry-run   # 뭐가 지워질지만 확인
+```
+
+## 알려진 갭
+
+- **디스크 여유 안전장치가 없다.** 예전 `run_backup.sh` 의 `MIN_FREE_GB`(여유 부족 시 백업 건너뜀)
+  에 해당. 현재 없음.
+- **Windows 콘솔에서 직접 실행하면 출력이 깨질 수 있다.** 로그에 한글·`—` 가 있어 cp949 콘솔에서
+  `UnicodeEncodeError` 가 난다. Docker(UTF-8)에선 무관. venv 로 직접 돌릴 땐
+  `PYTHONIOENCODING=utf-8` 을 주면 된다.
+
+## 흔한 함정
+
+- **`TZ` 누락** → 스케줄이 UTC 로 해석되어 3시간 어긋남.
+- **Docker Hub 401** → 만료된 자격증명. `docker logout` 후 재시도(로그인 불필요).
+- **인덱스 삭제** → `download/.downloaded_keys.txt` 지우면 전량 재다운로드.
+- **PowerShell `>`** → 바이너리 리다이렉트 시 파일 깨짐. Git Bash/cmd 사용.

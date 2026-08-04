@@ -1,0 +1,15 @@
+services:
+  backup:
+
+
+    build: .
+    image: alcheradev/ekyc_s3_download:v1.0.0
+    container_name: ekyc_s3_download
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OUT_DIR: /out
+      TZ: Asia/Seoul
+    command: ["--schedule", "03:00"]
+    volumes:
+      - ../download:/out
