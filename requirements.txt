@@ -1,7 +1,8 @@
-# 버전 고정 없음 — 실행 중인 파이썬(예: 3.6)에 맞는 버전을 pip 가 자동 선택.
-# (최신 boto3 는 Python 3.8+ 필요하므로 3.6 서버에선 고정하면 안 됨)
+# 최신 boto3 는 Python 3.8+ 필요
 boto3
-pycryptodome
 
-# --schedule (상주 모드) 에서만 필요. 4.x 는 API 가 통째로 다시 쓰여 3.x 코드와 호환되지 않는다.
+# decrypt.py 전용
+pycryptodome 
+
+# 4.0 미만 중 최신 버전 설치
 APScheduler<4

@@ -1,9 +1,11 @@
 # EKYC S3 저장된 셀피 이미지 백업
 
-S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내려받아 복호화 저장한다.
-국가과제 딥페이크 검증 데이터셋 확보용. 앱 소스/배포와 무관한 **독립 도구**이고 DB는 안 쓴다(S3만).
+S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내려받아 **암호화된 원본
+그대로** 저장한다. 국가과제 딥페이크 검증 데이터셋 확보용. 앱 소스/배포와 무관한 **독립 도구**이고
+DB는 안 쓴다(S3만). 복호화가 필요할 때는 별도 도구 `decrypt.py`를 쓴다(아래 "복호화" 섹션 참고).
 
-> ⚠️ **개인정보**: 얼굴 생체정보 **평문**이 로컬에 쌓인다. 
+> ⚠️ **개인정보**: 로컬에는 암호화 원본(`.enc`)만 쌓이며, 복호화 키(`DB_HEX_SECRET_KEY`)는 배치와
+> 분리해서 관리한다. 복호화 시에만 일시적으로 평문 얼굴 생체정보가 생성된다 — 디스크에 남기지 말 것.
 > id_card=신분증 원본은 목적 초과·주민번호 포함이라 수집 대상에서 제외.
 
 ## 구성
@@ -16,7 +18,7 @@ S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내
   컨테이너(kyc-image-backup) — APScheduler 로 매일 03:00 KST 실행
         │  backup_images.py  ──(AWS 키)──>  S3 (useb-kyc-files-prd)
         ▼
-  C:\S3_download\download\{날짜}.zip   ← 복호화 이미지를 날짜별 zip(무압축)으로 보관
+  C:\S3_download\download\{날짜}.zip   ← 암호화 원본(.enc)을 날짜별 zip(무압축)으로 보관
 ```
 
 스케줄은 **컨테이너 안**에 있다(`--schedule 03:00` → APScheduler). OS 작업 스케줄러나
@@ -38,7 +40,7 @@ C:\S3_download\
 │   ├── .env                  ★ 실제 키/설정 (커밋·공유 금지)
 │   └── README.md             이 문서
 └── download\                 ← 데이터 (영구 보관, 컨테이너에 /out 으로 마운트)
-    ├── {날짜}.zip            그날 새로 받은 이미지 (무압축 zip, 안에 {prefix}/파일명)
+    ├── {날짜}.zip            그날 새로 받은 암호화 원본 (무압축 zip, 안에 {prefix}/파일명.enc)
     ├── {날짜}_manifest_*.csv 실행별 감사로그
     └── .downloaded_keys.txt  중복방지 인덱스 (지우면 전량 재다운로드)
 ```
@@ -52,7 +54,6 @@ AWS_BUCKET_NAME=useb-kyc-files-prd
 AWS_REGION=ap-northeast-2
 AWS_ACCESS_KEY=...            # 프로덕션 버킷 접근 키
 AWS_SECRET_KEY=...
-DB_HEX_SECRET_KEY=...         # ★ 런타임 "평문" 복호화 키 (.env 원본값 아님)
 PREFIXES=id_crop,selfie,liveness           # 얼굴류만 (id_card=신분증 원본은 수집 안 함)
 RETENTION_DAYS=0                           # 보관기간(일). 0=파기 안 함. 아래 "보관기간 파기" 참고
 ```
@@ -61,8 +62,10 @@ RETENTION_DAYS=0                           # 보관기간(일). 0=파기 안 함
 (`environment: OUT_DIR: /out` + `volumes: ../download:/out`). 두 군데 있으면 어느 게 진짜인지
 헷갈린다. 어디에도 없으면 스크립트가 바로 죽는다 — 조용히 엉뚱한 폴더에 쌓이는 것보다 낫다.
 
-- **`DB_HEX_SECRET_KEY`**: 서버 `.env` 의 값은 부트스트랩 AES256으로 재암호화돼 있어 그대로 못 쓴다 →
-  **런타임 평문**을 넣어야 함(Secrets Manager 또는 `SECRET_KEY` 로 복호화해 취득).
+- **`DB_HEX_SECRET_KEY`**: 배치(`backup_images.py`)에는 더 이상 필요 없다(암호화 원본만 저장하므로
+  복호화 키가 배치 환경에 있을 이유가 없음). 복호화가 필요할 때만 `decrypt.py --hex-secret-key ...`
+  로 별도 사용한다(아래 "복호화" 섹션 참고). 서버 `.env` 의 값은 부트스트랩 AES256으로 재암호화돼
+  있어 그대로 못 쓴다 → **런타임 평문**을 넣어야 함(Secrets Manager 또는 `SECRET_KEY` 로 복호화해 취득).
 - **`.env` 에는 비밀만** 둔다. `TZ` 와 스케줄 시각은 `docker-compose.yml` 에 있다.
   이렇게 나눠야 compose/Dockerfile 만 다른 환경으로 복사하고 `.env` 는 그 환경 것으로 새로 쓸 수 있다.
 
@@ -164,7 +167,7 @@ powercfg /setactive SCHEME_CURRENT        # ← 위 두 줄을 적용시킴. 빠
 ## 동작
 
 - **저장: `download/{YYYY-MM-DD}.zip`** — 그날 **새로 받은 것만**, zip 1개로 묶어 저장.
-  zip 안 구조는 `{prefix}/{S3키}.jpg` (확장자는 매직바이트 자동 판별).
+  zip 안 구조는 `{prefix}/{S3키}.enc` (암호화 원본, 복호화 전엔 열 수 없음).
   - 같은 날 다시 실행하면 그날 zip 에 **새 것만 추가**(append).
   - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{prefix}/...`
 - `download/{날짜}_manifest_{시각}.csv` — 실행별 감사로그(zip 밖이라 열지 않고 확인 가능).
@@ -208,21 +211,54 @@ S3 엔 폴더가 없고 키 이름이 `id_card/xxx.jpg`, `selfie/xxx.jpg` 식이
 | `--limit N` | 처리 개수 제한(테스트용) |
 | `--run-tag` | 저장 이름(기본 오늘 날짜) |
 | `--since / --until` | S3 LastModified 기간 필터 |
-| `--keep-encrypted` | 복호화 안 하고 암호화 원본(.enc) 저장 |
 | `--no-archive` | zip 으로 안 묶고 낱개 파일로 저장 |
 | `--dry-run` | 대상만 나열 |
 | `--env-file` | 로드할 env 파일 경로 (기본: 스크립트 옆 `.env`) |
 
-## 복호화 방식 (파이썬 재현)
+## 복호화 (decrypt.py 사용법)
 
-S3 객체 = `IV(16바이트) || AES-CBC(PKCS5) 암호문`, 키 = plaintext `DB_HEX_SECRET_KEY` 의 UTF-8 바이트.
+배치는 복호화하지 않고 암호화 원본만 저장한다. **복호화는 필요한 개발자가 그때그때 별도로
+`decrypt.py`를 실행**해서 한다 — 로컬에 평문을 상시 보관하지 않기 위함이다.
+
+암호화 방식: S3 객체 = `IV(16바이트) || AES-CBC(PKCS5) 암호문`, 키 = plaintext `DB_HEX_SECRET_KEY`
+의 UTF-8 바이트(ImgCrypto와 동일 규격).
 
 ```python
 from Crypto.Cipher import AES; from Crypto.Util.Padding import unpad
 def dec(blob, key): return unpad(AES.new(key.encode(), AES.MODE_CBC, blob[:16]).decrypt(blob[16:]), 16)
 ```
 
-검증: zip 안 파일을 이미지 뷰어로 열어본다. 안 열리면 **평문 키가 아닌 것**.
+### CLI로 zip/폴더 전체 복호화
+
+```powershell
+# zip 전체 복호화
+venv\Scripts\python decrypt.py C:\S3_download\download\2026-08-06.zip --out C:\S3_download\decrypted --hex-secret-key <평문키>
+
+# 또는 .env 의 DB_HEX_SECRET_KEY 사용
+venv\Scripts\python decrypt.py C:\S3_download\download\2026-08-06.zip --out C:\S3_download\decrypted
+```
+
+의존성은 `pycryptodome`만 필요(`pip install pycryptodome`). `--no-archive`로 받은 `{날짜}/` 폴더를
+줘도 동일하게 동작한다.
+
+검증: `--out` 폴더의 파일을 이미지 뷰어로 열어본다. 안 열리면 **평문 키가 아닌 것**.
+
+### 다른 파이썬 코드에서 모듈로 사용 (예: 딥페이크 검증 파이프라인)
+
+복호화 결과를 디스크에 다시 쓰지 않고 그 자리에서 소비하려면 `decrypt.py`를 모듈로 import 한다.
+`iter_decrypted()`(zip/폴더 전체 순회)와 `decrypt_one()`(특정 1건만 조회)을 제공한다.
+
+```python
+from decrypt import iter_decrypted, decrypt_one
+
+# 벌크 — zip 전체를 훑어야 할 때
+for name, data in iter_decrypted(zip_path, hex_key):
+    img = Image.open(io.BytesIO(data))   # 원하는 라이브러리로 직접 디코딩
+    run_deepfake_check(img)
+
+# 단건 — 특정 1건만 필요할 때 (zip 전체를 순회하지 않음)
+data = decrypt_one(zip_path, "selfie/1234_abcd.jpg.enc", hex_key)
+```
 
 ## 다른 환경으로 옮기기
 
@@ -258,6 +294,8 @@ docker compose run --rm backup --retention-days 30 --dry-run   # 뭐가 지워�
 
 ## 알려진 갭
 
+- **복호화는 배치에 포함되어 있지 않다.** 필요한 개발자가 그때그때 `decrypt.py`를 개별적으로
+  실행한다(위 "복호화" 섹션 참고). 배치 환경에는 `DB_HEX_SECRET_KEY`를 두지 않는다.
 - **디스크 여유 안전장치가 없다.** 예전 `run_backup.sh` 의 `MIN_FREE_GB`(여유 부족 시 백업 건너뜀)
   에 해당. 현재 없음.
 - **Windows 콘솔에서 직접 실행하면 출력이 깨질 수 있다.** 로그에 한글·`—` 가 있어 cp949 콘솔에서
