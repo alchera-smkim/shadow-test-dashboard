@@ -15,7 +15,7 @@ DB는 안 쓴다(S3만). 복호화가 필요할 때는 별도 도구 `decrypt.py
   docker compose up -d
         │
         ▼
-  컨테이너(kyc-image-backup) — APScheduler 로 매일 03:00 KST 실행
+  컨테이너(ekyc_s3_download) — APScheduler 로 매일 03:00 KST 실행
         │  backup_images.py  ──(AWS 키)──>  S3 (useb-kyc-files-prd)
         ▼
   C:\S3_download\download\{날짜}.zip   ← 암호화 원본(.enc)을 날짜별 zip(무압축)으로 보관
@@ -40,7 +40,7 @@ C:\S3_download\
 │   ├── .env                  ★ 실제 키/설정 (커밋·공유 금지)
 │   └── README.md             이 문서
 └── download\                 ← 데이터 (영구 보관, 컨테이너에 /out 으로 마운트)
-    ├── {날짜}.zip            그날 새로 받은 암호화 원본 (무압축 zip, 안에 {prefix}/파일명.enc)
+    ├── {날짜}.zip            그날 새로 받은 암호화 원본 (무압축 zip, 안에 {고객사}/{prefix}/파일명.enc)
     ├── {날짜}_manifest_*.csv 실행별 감사로그
     └── .downloaded_keys.txt  중복방지 인덱스 (지우면 전량 재다운로드)
 ```
@@ -56,6 +56,7 @@ AWS_ACCESS_KEY=...            # 프로덕션 버킷 접근 키
 AWS_SECRET_KEY=...
 PREFIXES=id_crop,selfie,liveness           # 얼굴류만 (id_card=신분증 원본은 수집 안 함)
 RETENTION_DAYS=0                           # 보관기간(일). 0=파기 안 함. 아래 "보관기간 파기" 참고
+#CUSTOMER_IDS=331,332,206,266,109,272,255  # 저장 대상 고객사 화이트리스트. 없으면 코드 기본값(5개사) 사용
 ```
 
 **`OUT_DIR` 은 `.env` 에 두지 않는다.** 저장 경로는 `docker-compose.yml` 한 군데서만 정한다
@@ -102,6 +103,10 @@ docker compose down           # 중지
 ```
 
 `docker compose up -d` 직후 로그에 `[schedule] 매일 03:00 (KST) 실행 대기` 가 찍히면 정상이다.
+
+이름이 둘이라 헷갈리기 쉽다 — `docker compose` 명령에는 **서비스명 `backup`** 을 쓰고
+(`docker compose run --rm backup ...`), `docker` 명령에는 **컨테이너명 `ekyc_s3_download`** 를 쓴다
+(`docker logs -f ekyc_s3_download`). 둘 다 `docker-compose.yml` 에 정의돼 있다.
 
 ### 수동 1회 실행
 
@@ -167,9 +172,14 @@ powercfg /setactive SCHEME_CURRENT        # ← 위 두 줄을 적용시킴. 빠
 ## 동작
 
 - **저장: `download/{YYYY-MM-DD}.zip`** — 그날 **새로 받은 것만**, zip 1개로 묶어 저장.
-  zip 안 구조는 `{prefix}/{S3키}.enc` (암호화 원본, 복호화 전엔 열 수 없음).
+  zip 안 구조는 `{고객사}/{prefix}/{S3키}.enc` (암호화 원본, 복호화 전엔 열 수 없음).
+  고객사 번호는 S3 키(`{prefix}/{customerId}_{userId}_{nano}`)에서 뽑는다 — DB 스키마
+  `kyc{id}` 의 id 와 같은 값이며, manifest 의 `customer_id` 열과 일치한다.
+  `_` 구분자가 없는 구데이터(SHA-256 형태)는 `unknown/` 으로 모인다.
+  - **고객사 화이트리스트**: 아래 "고객사 = 저장 대상 필터" 참고 — 목록에 없는 고객사(및 `unknown`)는
+    `skipped_customer` 로 스킵되고 저장되지 않는다.
   - 같은 날 다시 실행하면 그날 zip 에 **새 것만 추가**(append).
-  - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{prefix}/...`
+  - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{고객사}/{prefix}/...`
 - `download/{날짜}_manifest_{시각}.csv` — 실행별 감사로그(zip 밖이라 열지 않고 확인 가능).
 - `download/.downloaded_keys.txt` — 다운로드 인덱스. 이미 받은 S3 키는 스킵(중복 방지).
   **지우면 전량 재다운로드** (디스크 주의).
@@ -179,7 +189,8 @@ powercfg /setactive SCHEME_CURRENT        # ← 위 두 줄을 적용시킴. 빠
 
 `--schedule HH:MM` 을 주면 `BlockingScheduler` + `CronTrigger` 로 매일 그 시각에 실행한다.
 시각 기준은 프로세스의 로컬 타임존 = compose 의 `TZ: Asia/Seoul`. (**`TZ` 가 빠지면 UTC 로 해석되어
-3시간 어긋난다.** Dockerfile 이 `tzdata` 를 까는 이유도 이것.)
+`03:00` 이 03:00 UTC = 12:00 KST 가 된다. S3 삭제 경계 09:00 KST 를 3시간 넘긴 시점이라
+그날 이미지를 못 받는다.** Dockerfile 이 `tzdata` 를 까는 이유도 이것.)
 
 | 설정 | 값 | 이유 |
 |---|---|---|
@@ -201,6 +212,24 @@ S3 엔 폴더가 없고 키 이름이 `id_card/xxx.jpg`, `selfie/xxx.jpg` 식이
 | `selfie` | 실시간 셀피 | ✅ |
 | `liveness` | liveness 4프레임 zip | ✅ |
 
+## 고객사 = 저장 대상 필터
+
+2026-08-18 확정: 아래 5개 고객사(`customer_id`) 이미지만 저장한다. 목록에 없는 고객사(및
+customerId 를 못 뽑은 `unknown`)는 `skipped_customer` 로 스킵 — S3 에서 내려받지 않고
+manifest 에만 기록한다. 매핑은 `prod.default_db.customers` 테이블 조회로 확인한 값이다.
+
+| 고객사 | customer_id | DB `customers.name` |
+|---|---|---|
+| 네이버 | 331, 332 | 네이버_인증(국내IP), 네이버_인증(해외IP) |
+| 당근마켓 | 206, 266 | 당근마켓, 당근마켓_운영 |
+| 코스콤 | 109 | 코스콤_인증사업부 |
+| GME | 272 | GME |
+| koreapaymentservice | 255 | KoreaPaymentService |
+
+기본값은 코드(`backup_images.py` 의 `ALLOWED_CUSTOMER_IDS`)에 있다. 바꿔야 하면 코드를 고치거나,
+`.env` 에 `CUSTOMER_IDS=331,332,206,266,109,272,255` 처럼 쉼표구분 목록을 주거나(둘 다 없으면
+코드 기본값을 씀), `--customer-ids` CLI 옵션으로 1회성으로 덮어쓸 수 있다.
+
 ## 옵션 (CLI 가 .env 보다 우선)
 
 | 옵션 | 설명 |
@@ -208,6 +237,7 @@ S3 엔 폴더가 없고 키 이름이 `id_card/xxx.jpg`, `selfie/xxx.jpg` 식이
 | `--schedule HH:MM` | 매일 그 시각에 실행하며 상주. 미지정 시 1회 실행 후 종료 |
 | `--retention-days N` | 실행 후 N일 초과분 파기. **0=파기 안 함(기본)** |
 | `--prefixes` | 대상 prefix |
+| `--customer-ids` | 저장 대상 customer_id 화이트리스트(쉼표구분) |
 | `--limit N` | 처리 개수 제한(테스트용) |
 | `--run-tag` | 저장 이름(기본 오늘 날짜) |
 | `--since / --until` | S3 LastModified 기간 필터 |
@@ -239,7 +269,9 @@ venv\Scripts\python decrypt.py C:\S3_download\download\2026-08-06.zip --out C:\S
 ```
 
 의존성은 `pycryptodome`만 필요(`pip install pycryptodome`). `--no-archive`로 받은 `{날짜}/` 폴더를
-줘도 동일하게 동작한다.
+줘도 동일하게 동작한다. `--out` 아래에는 zip/폴더 안의 구조가 그대로 재현된다
+(`{고객사}/{prefix}/파일명`). 고객사 폴더 도입 이전에 받은 옛 zip(`{prefix}/파일명.enc`)도
+그대로 복호화된다.
 
 검증: `--out` 폴더의 파일을 이미지 뷰어로 열어본다. 안 열리면 **평문 키가 아닌 것**.
 
@@ -257,7 +289,7 @@ for name, data in iter_decrypted(zip_path, hex_key):
     run_deepfake_check(img)
 
 # 단건 — 특정 1건만 필요할 때 (zip 전체를 순회하지 않음)
-data = decrypt_one(zip_path, "selfie/1234_abcd.jpg.enc", hex_key)
+data = decrypt_one(zip_path, "255/selfie/255_1_10883022262224095.enc", hex_key)
 ```
 
 ## 다른 환경으로 옮기기
@@ -304,7 +336,7 @@ docker compose run --rm backup --retention-days 30 --dry-run   # 뭐가 지워�
 
 ## 흔한 함정
 
-- **`TZ` 누락** → 스케줄이 UTC 로 해석되어 3시간 어긋남.
+- **`TZ` 누락** → 스케줄이 UTC 로 해석됨. `03:00` 이 12:00 KST 가 되어 삭제 경계 09:00 KST 를 넘김 → 그날 이미지 손실.
 - **Docker Hub 401** → 만료된 자격증명. `docker logout` 후 재시도(로그인 불필요).
 - **인덱스 삭제** → `download/.downloaded_keys.txt` 지우면 전량 재다운로드.
 - **PowerShell `>`** → 바이너리 리다이렉트 시 파일 깨짐. Git Bash/cmd 사용.
