@@ -40,7 +40,7 @@ C:\S3_download\
 │   ├── .env                  ★ 실제 키/설정 (커밋·공유 금지)
 │   └── README.md             이 문서
 └── download\                 ← 데이터 (영구 보관, 컨테이너에 /out 으로 마운트)
-    ├── {날짜}.zip            그날 새로 받은 암호화 원본 (무압축 zip, 안에 {고객사}/{prefix}/파일명.enc)
+    ├── {날짜}.zip            그날 새로 받은 암호화 원본 (무압축 zip, 안에 {고객사}/{transaction_id}/{prefix}_파일명.enc)
     ├── {날짜}_manifest_*.csv 실행별 감사로그
     └── .downloaded_keys.txt  중복방지 인덱스 (지우면 전량 재다운로드)
 ```
@@ -55,7 +55,6 @@ AWS_REGION=ap-northeast-2
 AWS_ACCESS_KEY=...            # 프로덕션 버킷 접근 키
 AWS_SECRET_KEY=...
 PREFIXES=id_crop,selfie,liveness           # 얼굴류만 (id_card=신분증 원본은 수집 안 함)
-RETENTION_DAYS=0                           # 보관기간(일). 0=파기 안 함. 아래 "보관기간 파기" 참고
 #CUSTOMER_IDS=331,332,206,266,109,272,255  # 저장 대상 고객사 화이트리스트. 없으면 코드 기본값(5개사) 사용
 ```
 
@@ -172,18 +171,26 @@ powercfg /setactive SCHEME_CURRENT        # ← 위 두 줄을 적용시킴. 빠
 ## 동작
 
 - **저장: `download/{YYYY-MM-DD}.zip`** — 그날 **새로 받은 것만**, zip 1개로 묶어 저장.
-  zip 안 구조는 `{고객사}/{prefix}/{S3키}.enc` (암호화 원본, 복호화 전엔 열 수 없음).
-  고객사 번호는 S3 키(`{prefix}/{customerId}_{userId}_{nano}`)에서 뽑는다 — DB 스키마
-  `kyc{id}` 의 id 와 같은 값이며, manifest 의 `customer_id` 열과 일치한다.
-  `_` 구분자가 없는 구데이터(SHA-256 형태)는 `unknown/` 으로 모인다.
+  zip 안 구조는 `{고객사}/{transaction_id}/{prefix}_{S3키}.enc` (암호화 원본, 복호화 전엔 열 수 없음).
+  같은 검증 세션(트랜잭션)의 id_crop/selfie/liveness 가 한 폴더에 모이도록 트랜잭션 단위로 묶고,
+  그 안에서는 prefix(`id_crop`/`selfie`/`liveness`)를 폴더 대신 **파일명 접두어**로 구분한다.
+  - 고객사 번호·트랜잭션 번호는 S3 키(`{prefix}/{customerId}_{userId}_{transactionId}_{nano}`)에서
+    뽑는다. `customerId` 는 DB 스키마 `kyc{id}` 의 id 와 같은 값이며, manifest 의 `customer_id` 열과
+    일치한다. `transactionId` 필드가 없는 구포맷(`{customerId}_{userId}_{nano}`)이나 `_` 구분자가
+    아예 없는 구데이터(SHA-256 형태)는 트랜잭션 쪽만(또는 둘 다) `unknown` 으로 떨어진다.
   - **고객사 화이트리스트**: 아래 "고객사 = 저장 대상 필터" 참고 — 목록에 없는 고객사(및 `unknown`)는
     `skipped_customer` 로 스킵되고 저장되지 않는다.
   - 같은 날 다시 실행하면 그날 zip 에 **새 것만 추가**(append).
-  - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{고객사}/{prefix}/...`
+  - 낱개 파일로 받고 싶으면 `--no-archive` → `download/{날짜}/{고객사}/{transaction_id}/{prefix}_...`
 - `download/{날짜}_manifest_{시각}.csv` — 실행별 감사로그(zip 밖이라 열지 않고 확인 가능).
 - `download/.downloaded_keys.txt` — 다운로드 인덱스. 이미 받은 S3 키는 스킵(중복 방지).
   **지우면 전량 재다운로드** (디스크 주의).
 - 중단해도 안전: 재실행하면 인덱스 기준으로 **이어받음**.
+- **다운로드 실패 시 재시도**: 객체 하나(`get_object`)가 실패하면 **같은 실행 안에서 즉시** 최대
+  3번까지 재시도한다(2초 → 4초 지수 백오프). 다음 스케줄(다음날 03:00)까지 기다리는 건 S3 삭제
+  경계(09:00 KST)를 이미 넘긴 뒤라 너무 늦다 — 일시적 오류(네트워크 순간 끊김, S3 5xx 등)를 그
+  자리에서 살리는 게 목적이다. 그래도 다 실패하면 manifest 에 `failed`로 남고, 인덱스에 없으니
+  다음 실행 때 다시 시도된다 — 단, 그 전에 S3 lifecycle 로 지워지면 그때는 복구 불가.
 
 ### 스케줄 동작 (APScheduler)
 
@@ -235,7 +242,6 @@ manifest 에만 기록한다. 매핑은 `prod.default_db.customers` 테이블 �
 | 옵션 | 설명 |
 |------|------|
 | `--schedule HH:MM` | 매일 그 시각에 실행하며 상주. 미지정 시 1회 실행 후 종료 |
-| `--retention-days N` | 실행 후 N일 초과분 파기. **0=파기 안 함(기본)** |
 | `--prefixes` | 대상 prefix |
 | `--customer-ids` | 저장 대상 customer_id 화이트리스트(쉼표구분) |
 | `--limit N` | 처리 개수 제한(테스트용) |
@@ -270,8 +276,9 @@ venv\Scripts\python decrypt.py C:\S3_download\download\2026-08-06.zip --out C:\S
 
 의존성은 `pycryptodome`만 필요(`pip install pycryptodome`). `--no-archive`로 받은 `{날짜}/` 폴더를
 줘도 동일하게 동작한다. `--out` 아래에는 zip/폴더 안의 구조가 그대로 재현된다
-(`{고객사}/{prefix}/파일명`). 고객사 폴더 도입 이전에 받은 옛 zip(`{prefix}/파일명.enc`)도
-그대로 복호화된다.
+(`{고객사}/{transaction_id}/{prefix}_파일명`). `decrypt.py` 는 경로 깊이를 가정하지 않으므로,
+트랜잭션 폴더 구조 도입 이전에 받은 옛 zip(`{고객사}/{prefix}/파일명.enc`)이나 그보다도 이전의
+구구조(`{prefix}/파일명.enc`)도 그대로 복호화된다.
 
 검증: `--out` 폴더의 파일을 이미지 뷰어로 열어본다. 안 열리면 **평문 키가 아닌 것**.
 
@@ -289,7 +296,7 @@ for name, data in iter_decrypted(zip_path, hex_key):
     run_deepfake_check(img)
 
 # 단건 — 특정 1건만 필요할 때 (zip 전체를 순회하지 않음)
-data = decrypt_one(zip_path, "255/selfie/255_1_10883022262224095.enc", hex_key)
+data = decrypt_one(zip_path, "255/1699999999-2233445566/selfie_255_1_1699999999-2233445566_10883022262224095.enc", hex_key)
 ```
 
 ## 다른 환경으로 옮기기
@@ -302,28 +309,6 @@ data = decrypt_one(zip_path, "255/selfie/255_1_10883022262224095.enc", hex_key)
 리눅스 서버라면 절전·로그온 세션 개념이 없으므로 위의 "전제"와 "재부팅된 날" 항목이 전부 무의미해진다.
 `docker compose up -d` 하나로 끝.
 
-## 보관기간 파기 (개인정보 최소보관)
-
-`--retention-days N` (또는 `.env` 의 `RETENTION_DAYS`) 을 주면 **매 실행 끝에** `OUT_DIR` 에서
-N일 초과된 산출물을 지운다. **기본값 0 = 파기 안 함** — 데이터를 지우는 기능이라 opt-in 이다.
-
-```yaml
-# docker-compose.yml — 30일 보관
-command: ["--schedule", "03:00", "--retention-days", "30"]
-```
-
-- **기준은 파일 mtime 이 아니라 이름의 날짜**(`{YYYY-MM-DD}.zip`). zip 은 같은 날 재실행 시
-  append 되어 mtime 이 갱신되므로 수집일과 어긋난다.
-- 대상: `{날짜}.zip`, `{날짜}_manifest_*.csv`, `{날짜}/`(--no-archive 산출물).
-- **안 지우는 것**: `.downloaded_keys.txt`(지우면 전량 재다운로드), 커스텀 `--run-tag` 산출물
-  (보관기간을 판단할 근거가 없음).
-- `--dry-run` 과 함께 주면 삭제 대상만 나열하고 실제로 안 지운다. **먼저 이걸로 확인할 것.**
-- 다운로드가 실패한 실행에서도 파기는 돈다 — 보관기간은 수집 성공 여부와 무관한 요건이다.
-
-```powershell
-docker compose run --rm backup --retention-days 30 --dry-run   # 뭐가 지워질지만 확인
-```
-
 ## 알려진 갭
 
 - **복호화는 배치에 포함되어 있지 않다.** 필요한 개발자가 그때그때 `decrypt.py`를 개별적으로
@@ -333,6 +318,8 @@ docker compose run --rm backup --retention-days 30 --dry-run   # 뭐가 지워�
 - **Windows 콘솔에서 직접 실행하면 출력이 깨질 수 있다.** 로그에 한글·`—` 가 있어 cp949 콘솔에서
   `UnicodeEncodeError` 가 난다. Docker(UTF-8)에선 무관. venv 로 직접 돌릴 땐
   `PYTHONIOENCODING=utf-8` 을 주면 된다.
+- **로컬 산출물(`download/`) 보관기간 파기는 이 도구가 하지 않는다.** 별도 프로세스에서 처리하기로
+  결정됨 — 갭이 아니라 의도적으로 범위 밖에 둔 것.
 
 ## 흔한 함정
 
