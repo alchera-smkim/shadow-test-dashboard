@@ -90,7 +90,25 @@ DB_HEX_SECRET_KEY=여기에_받은_키값
 | `failed` 개수가 0이 아님 | 키 값이 틀렸을 확률이 높음. 담당자에게 키를 다시 확인 |
 | 결과 파일이 어디 있는지 못 찾겠음 | `--out`을 상대경로로 줬을 가능성 — 3번 `--out` 설명 참고, 절대경로로 다시 실행 |
 
-## 8. 주의사항
+## 8. 파이썬 코드에서 모듈로 사용하기 (개발자용)
+
+`decrypt.py`를 CLI가 아니라 다른 파이썬 코드에서 직접 import 해서 쓸 수도 있다. 복호화 결과를
+디스크에 다시 쓰지 않고 그 자리에서 바로 소비하려는 경우(예: 딥페이크 검증 파이프라인)에 쓴다.
+`iter_decrypted()`(zip/폴더 전체 순회)와 `decrypt_one()`(특정 1건만 조회)을 제공한다.
+
+```python
+from decrypt import iter_decrypted, decrypt_one
+
+# 벌크 — zip 전체를 훑어야 할 때
+for name, data in iter_decrypted(zip_path, hex_key):
+    img = Image.open(io.BytesIO(data))   # 원하는 라이브러리로 직접 디코딩
+    run_deepfake_check(img)
+
+# 단건 — 특정 1건만 필요할 때 (zip 전체를 순회하지 않음)
+data = decrypt_one(zip_path, "255/1699999999-2233445566/selfie_255_1_1699999999-2233445566_10883022262224095.enc", hex_key)
+```
+
+## 9. 주의사항
 
 복호화된 파일은 생체정보(얼굴 이미지)를 포함한 개인정보 원본이다. 확인이 끝나면 로컬에
 남겨두지 말고 삭제한다.
