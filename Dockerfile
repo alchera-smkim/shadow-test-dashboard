@@ -10,6 +10,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backup_images.py .
+COPY backup_images.py repair_zip.py ./
 
 ENTRYPOINT ["python", "/app/backup_images.py"]
