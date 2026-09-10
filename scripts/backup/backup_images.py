@@ -1,37 +1,28 @@
 #!/usr/bin/env python3
 
 """
-KYC 얼굴 이미지 백업 스크립트
+eKYC image backup script
 
-S3(useb-kyc-files-prd)의 eKYC 얼굴 이미지(id_crop / selfie / liveness)를 lifecycle 삭제
-전에 내려받는다. 객체는 ImgCrypto(AES/CBC/PKCS5, IV 앞 16바이트)로 암호화되어 있는데,
-이 배치는 복호화하지 않고 암호화된 원본 그대로(.enc) 저장한다. 복호화가 필요한 개발자는
-별도 도구 decrypt.py 를 사용한다 (README.md 참고).
-
-기본은 한 번 실행하고 끝나는 배치이고, --schedule 을 주면 매일 그 시각에 실행하며 상주한다.
-상주 모드는 Docker 컨테이너로 띄우는 것을 전제로 한다. 자세한 내용은 README.md 참고.
-
-설정은 스크립트 옆의 .env 에서 자동 로드된다(실제 OS 환경변수가 있으면 그쪽이 우선,
-CLI 인자를 주면 그보다도 우선).
-
-사용 예 (Windows, C:\\S3_download\\tool 에서):
-    venv\\Scripts\\python backup_images.py                    # .env 의 PREFIXES 전량
-    venv\\Scripts\\python backup_images.py --prefixes selfie  # 특정 prefix 만
-    venv\\Scripts\\python backup_images.py --limit 5          # 소량 다운로드 테스트
-    venv\\Scripts\\python backup_images.py --dry-run          # 다운로드 대상 요약 확인
-    venv\\Scripts\\python backup_images.py --schedule 03:00   # 매일 03:00 에 실행하며 상주
+S3(useb-kyc-files-prd)의 모든 eKYC 이미지 객체를 내려받는다.
+객체는 ImgCrypto(AES/CBC/PKCS5, IV 앞 16바이트)로 암호화되어 있고 암호화된 원본 그대로(.enc) 저장한다.
+복호화는 별도 도구 decrypt.py 를 사용한다(README.md 참고).
 """
 
 import argparse
 import csv
+import json
 import logging
 import os
 import signal
 import sys
 import time
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    sys.exit("python-dotenv 가 필요합니다. `python -m pip install -r requirements.txt` 를 먼저 실행하세요.")
 try:
     import boto3
     from botocore.exceptions import ClientError
@@ -39,43 +30,14 @@ except ImportError:
     sys.exit("boto3 가 필요합니다. `pip install -r requirements.txt` 를 먼저 실행하세요.")
 
 
-DEFAULT_PREFIXES = ["id_crop", "selfie", "liveness"]
-
-# 저장 대상 고객사 화이트리스트 (2026-08-18 확정)
-# 값(회사명)은 참고용 — 필터링은 키(customer_id)로만 한다.
-ALLOWED_CUSTOMER_IDS = {
-    "331": "네이버_인증(국내IP)",
-    "332": "네이버_인증(해외IP)",
-    "206": "당근마켓",
-    "266": "당근마켓_운영",
-    "109": "코스콤_인증사업부",
-    "272": "GME",
-    "255": "KoreaPaymentService",
-}
 EXPIRED_SENTINEL = "EXPIRED"
-
 
 # --env-file 옵션 사용 시 경로 지정
 def resolve_env_file(script_dir: Path) -> Path:
     pre = argparse.ArgumentParser(add_help=False) 
     pre.add_argument("--env-file")
     known, _ = pre.parse_known_args()
-    return Path(known.env_file) if known.env_file else script_dir / ".env"
-
-
-def load_dotenv(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key, val = key.strip(), val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
-        if key:
-            os.environ.setdefault(key, val)
+    return Path(known.env_file) if known.env_file else script_dir.parents[1] / ".env"
 
 
 # object key basename에서 customerId 추출
@@ -134,13 +96,6 @@ def parse_schedule(value: str):
     return hour, minute
 
 
-# zip 은 목차(central directory)를 close() 시점에 한 번에 쓴다. 그래서 쓰는 도중 프로세스가
-# 죽으면 본문 바이트는 다 남아있어도 파일 전체가 "손상됨"으로 열리지 않는다. 이를 막기 위해
-#   (1) 작업 중에는 {run_tag}.zip.part 에 쓰고 정상 종료 시에만 {run_tag}.zip 으로 원자 교체
-#   (2) 다음 실행이 남아있는 .part 를 발견하면 목차를 재구성(repair_zip)해 이어붙인다
-#   (3) 인덱스(.downloaded_keys.txt)는 zip 이 발행된 뒤에만 기록한다
-# 세 가지를 조합한다. (3) 덕분에 강제 종료 시 해당 키들은 인덱스에 남지 않아 다음 실행에서
-# 다시 받는다 — 열리지 않는 zip 안에 갇힌 채 영영 누락되는 일이 없다.
 MANIFEST_FLUSH_EVERY = 200    # 이 개수마다 manifest 를 flush 한다
 
 
@@ -156,14 +111,14 @@ def salvage_part(part_path: Path):
     try:
         import repair_zip
     except ImportError:
-        print(f"  [warn] repair_zip.py 를 찾을 수 없어 {part_path.name} 의 목차를 "
+        print(f"  [경고] repair_zip.py 를 찾을 수 없어 {part_path.name} 의 목차를 "
               "되살릴 수 없습니다. backup_images.py 와 같은 폴더에 두세요.", file=sys.stderr)
         return None
 
     try:
         members, warnings = repair_zip.scan_members(part_path)
         for w in warnings:
-            print(f"  [warn] {w}", file=sys.stderr)
+            print(f"  [경고] {w}", file=sys.stderr)
         if not members:
             return None
         fixed = Path(str(part_path) + ".fixed")
@@ -171,7 +126,7 @@ def salvage_part(part_path: Path):
         fixed.replace(part_path)
         return written
     except Exception as e:
-        print(f"  [warn] 목차 재구성 실패 — {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"  [경고] 목차 재구성 실패 — {type(e).__name__}: {e}", file=sys.stderr)
         return None
 
 
@@ -186,7 +141,8 @@ def keys_in_archive(zf, prefixes) -> set:
         base = base[:-len(".enc")]
         for prefix in prefixes:
             if base.startswith(prefix + "_"):
-                keys.add(f"{prefix}/{base[len(prefix) + 1:]}")
+                original_base = base[len(prefix) + 1:]
+                keys.add(f"{prefix}/{original_base}" if prefix else original_base)
                 break
     return keys
 
@@ -215,7 +171,7 @@ def install_signal_handlers() -> None:
             pass          # 메인 스레드가 아니거나 지원하지 않는 플랫폼
 
 
-# 작업 스케줄러로 돌리면 stdout/stderr 가 어디에도 안 남아서 [recover]/[retry]/[fail]/요약이
+# 작업 스케줄러로 돌리면 stdout/stderr 가 어디에도 안 남아서 [복구]/[retry]/[다운로드 실패]/요약이
 # 전부 사라진다. 그래서 원래 스트림과 로그 파일에 동시에 쓴다(Docker 의 docker logs 도 유지).
 class _LogSink:
     def __init__(self, fh):
@@ -271,7 +227,7 @@ def start_run_log(args, out: Path, run_tag: str, ts: str):
     sys.stdout, sys.stderr = _Tee(saved_out, sink), _Tee(saved_err, sink)
 
     print(f"=== 실행 시작 {datetime.now().isoformat(timespec='seconds')} ===")
-    print(f"  out={out}  prefixes={args.prefixes}  run_tag={run_tag}")
+    print(f"  저장 폴더: {out}  실행 이름: {run_tag}")
 
     def close():
         print(f"=== 실행 종료 {datetime.now().isoformat(timespec='seconds')} ===")
@@ -295,15 +251,20 @@ def get_object_bytes(s3, bucket: str, key: str) -> bytes:
             last_err = e
             if attempt < GET_OBJECT_ATTEMPTS:
                 wait = GET_OBJECT_BACKOFF_SEC * (2 ** (attempt - 1))
-                print(f"  [retry {attempt}/{GET_OBJECT_ATTEMPTS}] {key} — {type(e).__name__}: {e}. {wait:.0f}s 후 재시도",
+                print(f"  [재시도 {attempt}/{GET_OBJECT_ATTEMPTS}] {key} — {type(e).__name__}: {e}. {wait:.0f}s 후 재시도",
                       file=sys.stderr)
                 time.sleep(wait)
     raise last_err
 
 
 # 1회 실행 = 이 함수 1회 호출. 실행 로그를 열고 본체를 돌린 뒤 반드시 닫는다.
+def backup_output_dir(args) -> Path:
+    out = Path(args.out or "download")
+    return out if out.is_absolute() else Path(__file__).resolve().parents[2] / out
+
+
 def run_backup(args) -> int:
-    out = Path(args.out)
+    out = backup_output_dir(args)
     out.mkdir(parents=True, exist_ok=True)
     run_tag = args.run_tag or datetime.now().strftime("%Y-%m-%d")
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -319,7 +280,10 @@ def run_backup(args) -> int:
 # S3 를 훑어 대상 객체를 내려받는 본체
 def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
     prefixes = [p.strip() for p in args.prefixes.split(",") if p.strip()]
-    customer_ids = {c.strip() for c in args.customer_ids.split(",") if c.strip()}
+    customer_ids = {c.strip() for c in os.environ.get("CUSTOMER_IDS", "").split(",") if c.strip()}
+    print(f"  수집 항목: {', '.join(prefixes) if prefixes else '전체'}")
+    print(f"  대상 고객사 ID: {', '.join(sorted(customer_ids)) if customer_ids else '전체'}")
+    print(f"  실행 방식: {'대상 확인만 (다운로드하지 않음)' if args.dry_run else '다운로드'}")
     since = parse_date(args.since)
     until = parse_date(args.until)
 
@@ -330,6 +294,15 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
         session_kwargs["aws_access_key_id"] = args.aws_access_key
         session_kwargs["aws_secret_access_key"] = args.aws_secret_key
     s3 = boto3.client("s3", **session_kwargs)
+
+    # 미지정이면 최상위 prefix를 자동 조회한다. 루트 객체도 포함한다.
+    if not prefixes:
+        discovered = set()
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=args.bucket, Delimiter="/"):
+            discovered.update(item["Prefix"][:-1] for item in page.get("CommonPrefixes", []))
+            if any(not obj["Key"].endswith("/") for obj in page.get("Contents", [])):
+                discovered.add("")
+        prefixes = sorted(discovered)
 
     # --no-archive 값을 안주면 archive=True(zip 모드)가 기본으로 세팅됨.
     archive = not args.no_archive
@@ -356,12 +329,12 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
                 n = salvage_part(done_zip)
                 if n is None:
                     archive_unrecovered = True
-                    print(f"[recover] !! {done_zip.name} 의 목차를 재구성하지 못했습니다 — "
+                    print(f"[복구] !! {done_zip.name} 의 목차를 재구성하지 못했습니다 — "
                           f"수동 확인 필요", file=sys.stderr)
                 else:
                     with zipfile.ZipFile(done_zip) as z:
                         archived_keys |= keys_in_archive(z, prefixes)
-                    print(f"[recover] 깨져 있던 {done_zip.name} 의 목차를 재구성했습니다 ({n:,}개)")
+                    print(f"[복구] 깨져 있던 {done_zip.name} 의 목차를 재구성했습니다 ({n:,}개)")
 
             # 강제 종료된 이전 실행이 .part 를 남겼으면, 이어붙이지 않고 그것부터 발행한다.
             # 완성된 아카이브를 다시 여는 일이 없어야 목차가 덮여 고아가 되는 일이 없다.
@@ -371,9 +344,9 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
                     archive_unrecovered = True
                     broken = out / f"{run_tag}_broken_{ts}.zip"
                     part_path.replace(broken)
-                    print(f"[recover] !! 중단된 실행의 아카이브를 되살리지 못했습니다 — "
+                    print(f"[복구] !! 중단된 실행의 아카이브를 되살리지 못했습니다 — "
                           f"{broken.name} 으로 보존합니다. 수동 복구: "
-                          f"python repair_zip.py {broken.name}", file=sys.stderr)
+                          f"python scripts/backup/repair_zip.py {broken}", file=sys.stderr)
                 elif n == 0:
                     part_path.unlink()          # 아무것도 안 받고 죽은 빈 껍데기
                 else:
@@ -383,7 +356,7 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
                         archived_keys |= keys_in_archive(z, prefixes)
                     published = next_zip_path(out, run_tag)
                     part_path.replace(published)
-                    print(f"[recover] 중단된 실행의 {n:,}개 항목을 {published.name} 으로 발행")
+                    print(f"[복구] 중단된 실행의 {n:,}개 항목을 {published.name} 으로 발행")
 
             # 이번 실행은 항상 새 아카이브로 시작한다 (append 아님)
             zf = zipfile.ZipFile(part_path, mode="w",
@@ -411,7 +384,7 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
     if reconciled:
         done_keys |= reconciled
         pending_keys.extend(sorted(reconciled))
-        print(f"[recover] 아카이브에만 있고 인덱스에 없던 키 {len(reconciled):,}개를 인덱스에 반영")
+        print(f"[복구] 아카이브에만 있고 인덱스에 없던 키 {len(reconciled):,}개를 인덱스에 반영")
 
     def commit_keys():
         if args.dry_run or not pending_keys:
@@ -439,8 +412,11 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
             for prefix in prefixes:
                 if stop:
                     break
-                print(f"[prefix] {prefix}/ 나열 중...")
-                for page in paginator.paginate(Bucket=args.bucket, Prefix=prefix + "/"):
+                print(f"[수집 항목] {prefix + '/' if prefix else '(최상위 경로)'} 파일 목록 조회 중...")
+                listing = {"Bucket": args.bucket, "Prefix": prefix + "/" if prefix else ""}
+                if not prefix:
+                    listing["Delimiter"] = "/"
+                for page in paginator.paginate(**listing):
                     if stop:
                         break
                     for obj in page.get("Contents", []):
@@ -471,8 +447,8 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
                         cid = parse_customer_id(key)
                         tid = parse_transaction_id(key) 
 
-                        # 고객사 화이트리스트: 대상 5개사가 아니면 저장하지 않음
-                        if cid not in customer_ids:
+                        # CUSTOMER_IDS가 설정된 경우에만 고객사 필터 적용
+                        if customer_ids and cid not in customer_ids:
                             counts["skipped_customer"] += 1
                             if args.full_manifest:
                                 writer.writerow([prefix, cid, key, size, last_modified, "skipped_customer"])
@@ -515,12 +491,12 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
                             code = e.response.get("Error", {}).get("Code", "")
                             counts["failed"] += 1
                             writer.writerow([prefix, cid, key, size, last_modified, f"failed:{code}"])
-                            print(f"  [skip] {key} — S3 오류 {code}", file=sys.stderr)
+                            print(f"  [다운로드 실패] {key} — S3 오류 {code}", file=sys.stderr)
 
                         except Exception as e:
                             counts["failed"] += 1
                             writer.writerow([prefix, cid, key, size, last_modified, f"failed:{type(e).__name__}"])
-                            print(f"  [fail] {key} — {type(e).__name__}: {e}", file=sys.stderr)
+                            print(f"  [다운로드 실패] {key} — {type(e).__name__}: {e}", file=sys.stderr)
 
     finally:
         if zf is not None:
@@ -542,12 +518,62 @@ def _run_backup(args, out: Path, run_tag: str, ts: str) -> int:
         # '이미 받음' 으로 남아 다시 받지 않게 되고 영영 못 여는 파일에 갇힌다.
         commit_keys()
 
-    print("\n=== 요약 ===")
+    labels = {
+        "downloaded": "다운로드 대상 (미실행)" if args.dry_run else "다운로드 완료",
+        "skipped_exists": "이미 다운로드하여 제외",
+        "skipped_filter": "지정한 기간 밖이라 제외",
+        "skipped_customer": "선택한 고객사가 아니라 제외",
+        "skipped_expired": "EXPIRED 표시로 제외",
+        "failed": "다운로드 실패",
+    }
+    print("\n=== 대상 확인 결과 (단위: 파일) ===" if args.dry_run else "\n=== 다운로드 결과 (단위: 파일) ===")
     for k, v in counts.items():
-        print(f"  {k}: {v}")
+        print(f"  {labels[k]}: {v:,}개")
     print(f"  저장 위치: {dest_desc}{' (zip, 무압축)' if archive else ''}")
-    print(f"  manifest: {manifest_path}")
+    print(f"  처리 내역 파일: {manifest_path}")
     return 1 if (counts["failed"] or archive_unrecovered) else 0
+
+
+def catch_up_needed(args, trigger, now: datetime) -> bool:
+    # CronTrigger와 같은 시간대/일광절약시간 규칙으로 최근 예약 시각을 계산한다.
+    due = trigger.get_next_fire_time(None, now - timedelta(days=2))
+    latest = None
+    while due is not None and due <= now:
+        latest = due
+        due = trigger.get_next_fire_time(due, due + timedelta(microseconds=1))
+    if latest is None:
+        return False
+    state_path = backup_output_dir(args) / ".last_success.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("invalid state")
+        completed = datetime.fromisoformat(state["completed_at"])
+        if completed.tzinfo is None:
+            raise ValueError("timezone missing")
+        return state.get("schedule") != args.schedule or not latest <= completed <= now
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        logging.warning("성공 기록을 읽을 수 없어 보충 백업을 실행합니다: %s", state_path)
+        return True
+
+
+def run_scheduled_backup(args) -> None:
+    if run_backup(args) != 0:
+        raise RuntimeError("백업 실패: 성공 기록을 갱신하지 않습니다.")
+    if args.dry_run or args.limit:
+        return
+    out = backup_output_dir(args)
+    out.mkdir(parents=True, exist_ok=True)
+    state_path = out / ".last_success.json"
+    temp_path = out / ".last_success.json.tmp"
+    state = {"completed_at": datetime.now(timezone.utc).isoformat(), "schedule": args.schedule}
+    with temp_path.open("w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    temp_path.replace(state_path)
 
 
 # Scheduler - 매일 지정 시각에 run_backup 을 호출하며 계속 대기
@@ -566,62 +592,69 @@ def run_scheduled(args, hour: int, minute: int) -> int:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     scheduler = BlockingScheduler()
+    trigger = CronTrigger(hour=hour, minute=minute, timezone=scheduler.timezone)
+    if args.catch_up and catch_up_needed(args, trigger, datetime.now(timezone.utc)):
+        print("[보충 실행] 놓친 예약 또는 성공 기록 없음 — 지금 한 번 백업합니다.", flush=True)
+        try:
+            run_scheduled_backup(args)
+        except Exception:
+            logging.exception("보충 백업 실패. 다음 예약 또는 재기동 시 다시 시도합니다.")
     scheduler.add_job(
-        run_backup, CronTrigger(hour=hour, minute=minute), args=[args], id="backup",
+        run_scheduled_backup, trigger, args=[args], id="backup",
         max_instances=1,          
         coalesce=True,            
         misfire_grace_time=3600, 
     )
     tz_name = datetime.now().astimezone().tzname()
-    print(f"[schedule] 매일 {hour:02d}:{minute:02d} ({tz_name}) 실행 대기 — Ctrl+C 로 종료", flush=True)
+    print(f"[예약 실행] 매일 {hour:02d}:{minute:02d} ({tz_name}) 실행 대기 — Ctrl+C 로 종료", flush=True)
 
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
-        print("\n[schedule] 종료")
+        print("\n[예약 실행] 종료")
     return 0
 
 
-# 아래는 CLI 전용 — build_arg_parser() 는 main() 에서만 씀.
+# CLI 옵션 정의 및 파싱
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="KYC 이미지 S3 백업 스크립트(암호화 원본 그대로 저장)",
+    argParser = argparse.ArgumentParser(
+        description="eKYC S3 Image backup",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--bucket", default=os.environ.get("AWS_BUCKET_NAME"), help="S3 버킷명")
-    p.add_argument("--aws-region", default=os.environ.get("AWS_REGION"), help="AWS 리전")
-    p.add_argument("--aws-access-key", default=os.environ.get("AWS_ACCESS_KEY"), help="AWS access key (미지정 시 기본 자격증명 체인/instance role 사용)")
-    p.add_argument("--aws-secret-key", default=os.environ.get("AWS_SECRET_KEY"), help="AWS secret key")
-    p.add_argument("--prefixes", default=os.environ.get("PREFIXES", ",".join(DEFAULT_PREFIXES)), help="쉼표구분 prefix 목록")
-    p.add_argument("--customer-ids", default=os.environ.get("CUSTOMER_IDS", ",".join(ALLOWED_CUSTOMER_IDS)), help="쉼표구분 저장 대상 customer_id 화이트리스트")
-    p.add_argument("--out", default=os.environ.get("OUT_DIR"), help="저장 루트 경로")
-    p.add_argument("--since", default=None, help="S3 LastModified 하한 (YYYY-MM-DD 또는 ISO-8601)")
-    p.add_argument("--until", default=None, help="S3 LastModified 상한 (YYYY-MM-DD 또는 ISO-8601)")
-    p.add_argument("--no-archive", action="store_true", help="zip 으로 묶지 않고 낱개 파일로 저장 (기본은 날짜별 zip)")
-    p.add_argument("--limit", type=int, default=0, help="처리 개수 제한(테스트용). 0=무제한")
-    p.add_argument("--run-tag", default=None, help="이번 실행 결과를 담을 하위 폴더명(기본: 오늘 날짜 YYYY-MM-DD)")
-    p.add_argument("--dry-run", action="store_true", help="다운로드/저장 없이 대상만 나열")
-    p.add_argument("--schedule", default=None, metavar="HH:MM", help="매일 이 시각(로컬 타임존)에 실행하며 상주. 미지정 시 한 번 실행하고 종료")
-    p.add_argument("--full-manifest", action="store_true", help="manifest 에 skipped_* 행까지 전부 남긴다 (기본: downloaded/failed 만)")
-    p.add_argument("--log-dir", default=os.environ.get("LOG_DIR"), help="실행 로그를 남길 폴더 (기본: --out 과 같은 곳)")
-    p.add_argument("--no-log", action="store_true", help="실행 로그 파일을 만들지 않는다")
-    p.add_argument("--env-file", default=None, help="로드할 env 파일 경로 (기본: 스크립트 옆 .env)")
-    return p
+    argParser.add_argument("--bucket", default=os.environ.get("AWS_BUCKET_NAME"), help="S3 버킷명")
+    argParser.add_argument("--aws-region", default=os.environ.get("AWS_REGION"), help="AWS 리전")
+    argParser.add_argument("--aws-access-key", default=os.environ.get("AWS_ACCESS_KEY"), help="AWS access key (미지정 시 기본 자격증명 체인/instance role 사용)")
+    argParser.add_argument("--aws-secret-key", default=os.environ.get("AWS_SECRET_KEY"), help="AWS secret key")
+    argParser.add_argument("--prefixes", default=os.environ.get("PREFIXES", ""), help="쉼표구분 prefix 목록 (미지정 또는 빈 값이면 전체)")
+    argParser.add_argument("--out", default=os.environ.get("OUT_DIR") or "download", help="저장 경로 (상대경로는 프로젝트 루트 기준, 기본: download)")
+    argParser.add_argument("--since", default=None, help="S3 LastModified 하한 (YYYY-MM-DD 또는 ISO-8601)")
+    argParser.add_argument("--until", default=None, help="S3 LastModified 상한 (YYYY-MM-DD 또는 ISO-8601)")
+    argParser.add_argument("--no-archive", action="store_true", help="zip 으로 묶지 않고 낱개 파일로 저장 (기본은 날짜별 zip)")
+    argParser.add_argument("--limit", type=int, default=0, help="처리 개수 제한(테스트용). 0=무제한")
+    argParser.add_argument("--run-tag", default=None, help="이번 실행 결과를 담을 하위 폴더명(기본: 오늘 날짜 YYYY-MM-DD)")
+    argParser.add_argument("--dry-run", action="store_true", help="다운로드/저장 없이 대상만 나열")
+    argParser.add_argument("--schedule", default=None, metavar="HH:MM", help="매일 이 시각(로컬 타임존)에 실행하며 상주. 미지정 시 한 번 실행하고 종료")
+    argParser.add_argument("--catch-up", action="store_true", help="기동 시 놓친 예약을 한 번 보충 (--schedule 필수)")
+    argParser.add_argument("--full-manifest", action="store_true", help="manifest 에 skipped_* 행까지 전부 남긴다 (기본: downloaded/failed 만)")
+    argParser.add_argument("--log-dir", default=os.environ.get("LOG_DIR"), help="실행 로그를 남길 폴더 (기본: --out 과 같은 곳)")
+    argParser.add_argument("--no-log", action="store_true", help="실행 로그 파일을 만들지 않는다")
+    argParser.add_argument("--env-file", default=None, help="로드할 env 파일 경로 (기본: 프로젝트 루트 .env)")
+    return argParser
 
 
 def main() -> int:
     install_signal_handlers()
 
     env_file = resolve_env_file(Path(__file__).resolve().parent)
-    load_dotenv(env_file)
+    load_dotenv(env_file, override=False, interpolate=False)
 
-    args = build_arg_parser().parse_args()
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if args.catch_up and (not args.schedule or args.dry_run or args.limit):
+        parser.error("--catch-up은 --schedule과 함께 사용하며 --dry-run 또는 0이 아닌 --limit과 함께 사용할 수 없습니다.")
 
     if not args.bucket:
         sys.exit("--bucket (또는 .env 의 AWS_BUCKET_NAME) 이 필요합니다.")
-    if not args.out:
-        sys.exit("--out (또는 OUT_DIR) 이 필요합니다. Docker 로 돌린다면 "
-                 "docker-compose.yml 의 environment 에 OUT_DIR 이 있어야 합니다.")
 
     schedule_at = parse_schedule(args.schedule) if args.schedule else None
     parse_date(args.since)

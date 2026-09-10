@@ -7,24 +7,23 @@ Docker 없는 PC 에서 eKYC S3 백업을 Windows 작업 스케줄러에 등록�
     python -m venv venv
     venv\Scripts\pip install -r requirements.txt
     .env 파일 작성 (AWS_BUCKET_NAME, AWS_REGION, AWS_ACCESS_KEY, AWS_SECRET_KEY, PREFIXES)
-    ※ OUT_DIR 은 .env 에 두지 않는다 — 이 스크립트의 -OutDir 인자로만 정한다.
+    OUT_DIR 은 .env 에 설정한다. 생략하면 프로젝트 내부 download 폴더를 사용한다.
 
-기본 -OutDir 은 DeepfakeApiServer 가 이미지를 읽어가는 실제 폴더다(딥페이크 검증 파이프라인 연동).
-다른 위치에 받고 싶을 때만 -OutDir 로 덮어쓴다.
+-OutDir 을 지정하면 .env 의 OUT_DIR 보다 우선한다.
 
 사용 예:
-    .\setup_task_scheduler.ps1                                          # 기본 OutDir(DeepfakeApiServer\images) 사용
-    .\setup_task_scheduler.ps1 -ToolDir "D:\ekyc\tool" -OutDir "D:\ekyc\download" -Time "02:30"
+    .\scripts\window_setup\setup_task_scheduler.ps1                                          # .env OUT_DIR 또는 download 사용
+    .\scripts\window_setup\setup_task_scheduler.ps1 -ToolDir "D:\ekyc" -OutDir "D:\ekyc\download" -Time "02:30"
 #>
 param(
-    [string]$ToolDir = "C:\S3_download\tool",
-    [string]$OutDir = "C:\Users\ALCHERA\DeepfakeApiServer_win-x64_20260625\DeepfakeApiServer_win-x64\images",
+    [string]$ToolDir = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
+    [string]$OutDir = "",
     [string]$TaskName = "eKYC S3 Backup",
     [string]$Time = "03:00"
 )
 
 $PythonExe = Join-Path $ToolDir "venv\Scripts\python.exe"
-$ScriptPath = Join-Path $ToolDir "backup_images.py"
+$ScriptPath = Join-Path $ToolDir "scripts\backup\backup_images.py"
 
 if (-not (Test-Path $PythonExe)) {
     Write-Error "venv 가 없습니다. 먼저 이 명령으로 만드세요:`n  cd `"$ToolDir`"`n  python -m venv venv`n  venv\Scripts\pip install -r requirements.txt"
@@ -39,8 +38,12 @@ if (-not (Test-Path (Join-Path $ToolDir ".env"))) {
 }
 
 # --schedule 은 안 준다 — 상주 대신 Task Scheduler 가 매일 깨워서 1회 실행하고 끝나는 방식.
+$ScriptArguments = "`"$ScriptPath`""
+if ($OutDir) {
+    $ScriptArguments += " --out `"$OutDir`""
+}
 $Action = New-ScheduledTaskAction -Execute $PythonExe `
-    -Argument "`"$ScriptPath`" --out `"$OutDir`"" `
+    -Argument $ScriptArguments `
     -WorkingDirectory $ToolDir
 
 $Trigger = New-ScheduledTaskTrigger -Daily -At $Time

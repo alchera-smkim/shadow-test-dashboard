@@ -20,10 +20,10 @@ Ctrl+C, 예외) 파일 본문은 전부 디스크에 남지만 목차와 EOCD �
 잘린 마지막 멤버와 CRC 가 안 맞는 멤버는 제외하고 보고한다.
 
 사용 예:
-    python repair_zip.py 2026-08-27.zip                    # -> 2026-08-27.repaired.zip
-    python repair_zip.py 2026-08-27.zip --out fixed.zip
-    python repair_zip.py 2026-08-27.zip --list             # 복구 안 하고 내용만 확인
-    python repair_zip.py 2026-08-27.zip --in-place         # 원본을 복구본으로 교체(.bak 남김)
+    python scripts/backup/repair_zip.py 2026-08-27.zip                    # -> 2026-08-27.repaired.zip
+    python scripts/backup/repair_zip.py 2026-08-27.zip --out fixed.zip
+    python scripts/backup/repair_zip.py 2026-08-27.zip --list             # 복구 안 하고 내용만 확인
+    python scripts/backup/repair_zip.py 2026-08-27.zip --in-place         # 원본을 복구본으로 교체(.bak 남김)
 """
 
 import argparse

@@ -13,8 +13,8 @@ skipped_exists 로 건너뛰기 때문에 영영 다시 받지 않는다 — 조
 깨진 zip 도 읽는다(repair_zip.scan_members 사용, 파일은 건드리지 않음).
 
 사용 예:
-    python reconcile.py --out-dir "C:\\...\\images"
-    python reconcile.py --out-dir "C:\\...\\images" --fix
+    python scripts/backup/reconcile.py --out-dir "C:\\...\\images"
+    python scripts/backup/reconcile.py --out-dir "C:\\...\\images" --fix
 """
 
 import argparse
@@ -25,9 +25,6 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_PREFIXES = ["id_crop", "selfie", "liveness"]
-
-
 # zip 멤버명({cid}/{tid}/{prefix}_{base}.enc) 에서 원래 S3 키({prefix}/{base}) 를 역산
 def member_to_key(name: str, prefixes) -> str:
     base = name.rsplit("/", 1)[-1]
@@ -36,7 +33,8 @@ def member_to_key(name: str, prefixes) -> str:
     base = base[:-len(".enc")]
     for prefix in prefixes:
         if base.startswith(prefix + "_"):
-            return f"{prefix}/{base[len(prefix) + 1:]}"
+            original_base = base[len(prefix) + 1:]
+            return f"{prefix}/{original_base}" if prefix else original_base
     return ""
 
 
@@ -63,8 +61,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--out-dir", required=True, help="zip 과 .downloaded_keys.txt 가 있는 폴더")
-    p.add_argument("--prefixes", default=os.environ.get("PREFIXES", ",".join(DEFAULT_PREFIXES)),
-                   help="쉼표구분 prefix 목록 (멤버명 → S3 키 역산에 필요)")
+    p.add_argument("--prefixes", default=os.environ.get("PREFIXES", ""),
+                   help="쉼표구분 prefix 목록 (미지정이면 인덱스에서 자동 추출)")
     p.add_argument("--fix", action="store_true",
                    help="누락 키를 인덱스에서 제거해 다시 받게 한다 (.bak 백업 후)")
     p.add_argument("--show", type=int, default=10, help="누락 키 예시 출력 개수")
@@ -83,6 +81,8 @@ def main() -> int:
         sys.exit(f"인덱스가 없습니다: {index_path}")
 
     index_keys = {ln.strip() for ln in index_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    if not prefixes:
+        prefixes = sorted({key.split("/", 1)[0] if "/" in key else "" for key in index_keys})
     print(f"[index] {index_path.name}: {len(index_keys):,}개 키")
 
     zip_keys, unreadable = set(), []

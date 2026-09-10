@@ -6,3 +6,6 @@ pycryptodome
 
 # 4.0 미만 중 최신 버전 설치
 APScheduler<4
+
+# 백업 / 복호화 공통 .env 로더
+python-dotenv

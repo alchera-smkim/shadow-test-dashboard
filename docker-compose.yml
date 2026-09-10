@@ -8,6 +8,8 @@ services:
     environment:
       OUT_DIR: /out
       TZ: Asia/Seoul
-    command: ["--schedule", "03:00"]
+    command: ["--schedule", "03:00", "--catch-up"]
     volumes:
-      - ../download:/out
+      - type: bind
+        source: ${OUT_DIR:-./download}
+        target: /out

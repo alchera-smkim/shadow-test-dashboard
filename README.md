@@ -1,14 +1,7 @@
 # EKYC S3 저장된 셀피 이미지 백업
 
-S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내려받아 **암호화된 원본
-그대로** 저장하는 도구다. 국가과제 딥페이크 검증 데이터셋 확보용. 앱 소스/배포와 무관한
-**독립 도구**이고 DB는 쓰지 않는다(S3만 접근). 복호화가 필요할 때는 별도 도구 `decrypt.py`를
-쓴다(["복호화 도구" 섹션](#복호화-도구-decryptpy) 참고).
-
-> ⚠️ **개인정보 취급 주의**
-> - 로컬에는 암호화 원본(`.enc`)만 쌓인다. 복호화 키(`DB_HEX_SECRET_KEY`)는 이 배치 환경에 두지 않는다.
-> - 복호화는 그때그때 필요할 때만 별도로 수행하며, 결과(평문 얼굴 이미지)를 디스크에 남기지 않는다.
-> - `id_card`(신분증 원본)는 목적 초과·주민번호 포함이라 수집 대상에서 애초에 제외한다.
+S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내려받아 암호화된 원본 그대로 저장하는 도구다.
+복호화가 필요할 때는 별도 도구 `scripts/decrypt/decrypt.py`를 쓴다(["복호화 도구" 섹션](#복호화-도구-decryptpy) 참고).
 
 ## 목차
 
@@ -45,45 +38,101 @@ S3(`useb-kyc-files-prd`)의 eKYC 얼굴 이미지를 lifecycle 삭제 전에 내
 
 ### A-2. 폴더 구성
 
+프로젝트 루트를 작업 디렉터리로 사용한다. 예시는 Windows `C:\S3_download`,
+Linux `~/s3-backup`에 저장소를 배치한 경우다. `scripts/backup/`만 복사하지 말고 루트 설정 파일도 함께 배치한다.
+
+```text
+S3_image_download/            # 프로젝트 루트
+├── scripts/
+│   ├── backup/
+│   │   ├── backup_images.py  # S3 다운로드 / 예약 실행
+│   │   ├── repair_zip.py     # ZIP 목차 복구
+│   │   └── reconcile.py      # 다운로드 인덱스와 ZIP 대조
+│   ├── decrypt/
+│   │   └── decrypt.py        # 독립 실행 가능한 복호화 도구
+│   └── window_setup/
+│       └── setup_task_scheduler.ps1
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+├── .dockerignore
+├── .gitignore
+├── .env                      # 로컬 설정, Git에 포함하지 않음
+├── README.md
+├── download/                # 백업 결과, 컨테이너 /out에 연결
+└── test_data/               # 로컬 테스트 이미지 및 결과
+    ├── original_images/     # 원본 테스트 이미지
+    ├── encrypted_images/    # 기존 AES-CBC 테스트 이미지 (.enc)
+    ├── new_encrypted_images/ # AES-GCM v1 테스트 이미지 (.enc)
+    └── decrypted_images/    # 복호화 결과 이미지
 ```
-C:\S3_download\
-├── tool\                     ← 이 저장소 내용을 그대로 복사
-│   ├── backup_images.py
-│   ├── repair_zip.py         ← 중단된 실행이 남긴 zip 목차 복구용
-│   ├── Dockerfile
-│   ├── docker-compose.yml
-│   ├── requirements.txt
-│   ├── .dockerignore
-│   ├── .env                  ← A-3 에서 새로 작성
-│   └── README.md
-└── download\                 ← 데이터 저장 위치 (컨테이너에 /out 으로 마운트됨)
-```
+
+`download/`는 Git 및 Docker 빌드에서 제외한다. `test_data/`의 테스트 샘플은 Git으로 관리하며 Docker 빌드에서는 제외한다.
+`.idea/`, `venv/`, `__pycache__/` 등 개발 환경 폴더는 위 구조에서 생략했다.
 
 ### A-3. `.env` 작성
 
-`tool\` 폴더 안에 `.env` 파일을 새로 만들고 아래 값을 채운다.
+프로젝트 루트에 `.env` 파일을 새로 만들고 아래 값을 채운다.
 
 ```
 AWS_BUCKET_NAME=useb-kyc-files-prd
 AWS_REGION=ap-northeast-2
 AWS_ACCESS_KEY=<프로덕션 버킷 접근 키>
 AWS_SECRET_KEY=<시크릿 키>
-PREFIXES=id_crop,liveness
-#CUSTOMER_IDS=331,332,206,266,109,272,255  # 생략 가능 — 코드 기본값(5개사)을 그대로 쓸 거면 안 넣어도 됨
+PREFIXES=
+# 빈 값 또는 생략: 전체 prefix 다운로드
+CUSTOMER_IDS=
+# 빈 값 또는 생략: 전체 고객사. 제한하려면 CUSTOMER_IDS=331,332
 ```
 
-> **`OUT_DIR`은 `.env`에 넣지 않는다.** 저장 경로는 `docker-compose.yml`의
-> `environment: OUT_DIR` / `volumes` 항목 한 곳에서만 정의한다. 두 곳에 나눠 정의하면 어느 쪽이
-> 실제로 적용되는지 헷갈리는 문제가 생기기 때문이다. 어느 쪽에도 값이 없으면 스크립트가 즉시
-> 종료된다 — 잘못된 위치에 조용히 쌓이는 것을 막기 위한 의도적인 동작이다.
->
-> `DB_HEX_SECRET_KEY`는 이 배치용 `.env`에 넣지 않는다. 배치는 암호화 원본만 저장하므로 복호화
-> 키가 필요 없다. 복호화가 필요할 때는 `decrypt.py` 실행 시에만 별도로 지정한다.
+`.env`의 `OUT_DIR`은 **서버(호스트)의 실제 저장 경로**다. 미설정 또는 빈 값이면
+프로젝트 내부 `./download` 폴더를 자동 생성해 사용한다. 상대경로는 프로젝트 루트 기준이다.
+
+```dotenv
+OUT_DIR=./download
+# 다른 저장 위치를 사용하려면 위 값을 변경한다. 예: OUT_DIR=/data/images
+```
+
+컨테이너 내부 저장 경로는 항상 `/out`이다. `docker-compose.yml`의 다음 설정이
+호스트의 `OUT_DIR` 폴더를 컨테이너의 `/out`에 연결한다.
+
+```yaml
+environment:
+  OUT_DIR: /out
+volumes:
+  - type: bind
+    source: ${OUT_DIR:-./download}
+    target: /out
+```
+
+`source: ${OUT_DIR:-./download}`는 `.env`의 값을 사용하고, 미설정·빈 값이면 `./download`를 사용한다.
+따라서 저장 위치를 바꿀 때는 `.env`만 수정하며, **`environment`의 `OUT_DIR: /out`은 변경할 필요가 없다.**
+예를 들어 `OUT_DIR=/data/images`이면 컨테이너가 `/out`에 쓴 파일이 서버의 `/data/images`에 저장된다.
+
+`.env` 변경 후 프로젝트 루트에서 다음 명령으로 적용한다.
+
+```bash
+docker compose up -d
+```
+
+복호화 스크립트도 사용할 경우 같은 프로젝트 루트 `.env`에 키를 추가한다.
+
+```dotenv
+DB_HEX_SECRET_KEY=여기에_받은_키값
+STORAGE_GCM_V1_KEY=Base64로_인코딩된_32바이트_GCM_키
+```
+
+`scripts/decrypt/decrypt.py`가 이 값을 자동으로 읽으므로 `--hex-secret-key`를 매번 지정할 필요가 없다.
+백업 스크립트는 이 키를 사용하지 않으며, 키를 설정해도 백업 시 자동 복호화하지 않는다.
 
 ### A-4. 빌드
 
+Compose 명령은 모두 프로젝트 루트에서 실행한다. Linux에서는 `cd ~/s3-backup` 후 같은 명령을 사용한다.
+이전 `../download`에 백업이 있다면 `.env`의 `OUT_DIR`로 해당 경로를 유지하거나,
+백업을 중지하고 인덱스·ZIP·manifest를 포함한 저장 폴더 전체를 새 위치로 옮긴 뒤 시작한다.
+
 ```powershell
-cd C:\S3_download\tool
+cd C:\S3_download
 docker compose build
 ```
 
@@ -108,7 +157,7 @@ docker compose logs -f        # 로그 확인
 docker compose down           # 중지
 ```
 
-`docker compose up -d` 직후 로그에 `[schedule] 매일 03:00 (KST) 실행 대기`가 출력되면 정상이다.
+`docker compose up -d` 후 필요한 보충 백업을 마치고 `[예약 실행] 매일 03:00 (KST) 실행 대기`가 출력되면 정상이다.
 
 명령에서 서비스명과 컨테이너명이 다르므로 주의한다: `docker compose` 명령에는 서비스명 `backup`을
 쓰고(`docker compose run --rm backup ...`), `docker` 명령에는 컨테이너명 `ekyc_s3_download`를
@@ -116,11 +165,11 @@ docker compose down           # 중지
 
 ### A-7. (선택) 수동 1회 실행
 
-`docker compose run`에 인자를 주면 `docker-compose.yml`의 기본 `command`(`--schedule 03:00`)가
+`docker compose run`에 인자를 주면 `docker-compose.yml`의 기본 `command`(`--schedule 03:00 --catch-up`)가
 대체되어, 상주하지 않고 1회만 실행 후 종료한다.
 
 ```powershell
-docker compose run --rm backup                      # .env 의 PREFIXES 전량, 1회
+docker compose run --rm backup --limit 0            # .env 설정대로 무제한, 1회
 docker compose run --rm backup --prefixes id_crop   # 특정 prefix 만
 docker compose run --rm backup --limit 5            # 소량 테스트
 docker compose run --rm backup --dry-run            # 대상만 나열, 다운로드 없음
@@ -131,7 +180,7 @@ docker compose run --rm backup --dry-run            # 대상만 나열, 다운�
 `docker-compose.yml`의 `command`를 수정하고 `docker compose up -d`로 재생성한다.
 
 ```yaml
-command: ["--schedule", "03:00"]
+command: ["--schedule", "03:00", "--catch-up"]
 ```
 
 S3 삭제 경계는 매일 09:00 KST이므로, 그 전에만 실행되면 된다. 03:00 실행 시 6시간의 여유가 있다.
@@ -155,54 +204,53 @@ S3 삭제 경계는 매일 09:00 KST이므로, 그 전에만 실행되면 된다
 ### B-2. 폴더 구성 및 패키지 설치
 
 ```powershell
-cd C:\S3_download\tool
+cd C:\S3_download
 python -m venv venv
 venv\Scripts\pip install -r requirements.txt
 ```
 
 > `requirements.txt`에는 `APScheduler`도 포함되어 있지만, 이 설치 방법에서는 실제로 사용하지
-> 않는다(`boto3`만 있으면 동작한다). 그대로 설치해도 무해하므로 별도로 제외할 필요는 없다.
+> 않는다(`boto3`와 `python-dotenv`가 있으면 동작한다). 그대로 설치해도 무해하므로 별도로 제외할 필요는 없다.
 
 ### B-3. `.env` 작성
+
+프로젝트 루트에 작성한다. 백업 스크립트는 실행 위치와 관계없이 이 파일을 기본으로 읽는다.
 
 ```
 AWS_BUCKET_NAME=useb-kyc-files-prd
 AWS_REGION=ap-northeast-2
 AWS_ACCESS_KEY=<프로덕션 버킷 접근 키>
 AWS_SECRET_KEY=<시크릿 키>
-PREFIXES=id_crop,liveness
-#CUSTOMER_IDS=331,332,206,266,109,272,255  # 생략 가능 — 코드 기본값(5개사)을 그대로 쓸 거면 안 넣어도 됨
+PREFIXES=
+# 빈 값 또는 생략: 전체 prefix 다운로드
+CUSTOMER_IDS=
+# 빈 값 또는 생략: 전체 고객사. 제한하려면 CUSTOMER_IDS=331,332
 ```
 
-> **`OUT_DIR`은 여기에도 넣지 않는다.** 저장 경로는 B-4의 등록 스크립트에 `-OutDir` 인자로
-> 전달한다 — 설치 방법 A에서 `docker-compose.yml`이 그 역할을 하던 것과 같은 원칙이다.
+`.env`에 `OUT_DIR=./download`를 설정할 수 있다. 생략하거나 비우면 프로젝트 내부 `download/`를 자동 생성한다.
 
 ### B-4. 작업 스케줄러 등록
 
-`setup_task_scheduler.ps1`을 **관리자 권한 PowerShell**에서 실행한다.
+`scripts/window_setup/setup_task_scheduler.ps1`을 프로젝트 루트에서 **관리자 권한 PowerShell**로 실행한다.
+`-ToolDir`은 프로젝트 루트 경로이며, 생략하면 등록 스크립트에서 두 단계 위인 프로젝트 루트를 사용한다.
+이미 등록한 작업은 폴더 정리 후 이 명령으로 다시 등록해야 새 경로가 적용된다.
 
 ```powershell
-.\setup_task_scheduler.ps1
+.\scripts\window_setup\setup_task_scheduler.ps1
 ```
 
-`-OutDir`을 안 주면 스크립트 기본값이 적용되는데, 이 기본값이 **DeepfakeApiServer가 실제로
-이미지를 읽어가는 폴더**다(딥페이크 검증 파이프라인 연동 경로):
-
-```
-C:\Users\ALCHERA\DeepfakeApiServer_win-x64_20260625\DeepfakeApiServer_win-x64\images
-```
-
-다른 위치에 받아야 하는 경우에만 `-OutDir`로 덮어쓴다:
+`-OutDir`을 생략하면 실행할 때마다 `.env`의 `OUT_DIR`을 읽는다. 이 값도 없으면 프로젝트 내부
+`download/`를 사용한다. 등록 시 저장 경로를 고정하려는 경우에만 `-OutDir`을 지정한다:
 
 ```powershell
-.\setup_task_scheduler.ps1 -ToolDir "C:\S3_download\tool" -OutDir "C:\다른\경로" -Time "03:00"
+.\scripts\window_setup\setup_task_scheduler.ps1 -ToolDir "C:\S3_download" -OutDir "C:\다른\경로" -Time "03:00"
 ```
 
 이 스크립트가 등록하는 작업의 동작:
 
 | 설정 | 값 | 의미 |
 |---|---|---|
-| 실행 명령 | `python backup_images.py --out {OutDir}` | 매일 지정 시각에 1회 실행 |
+| 실행 명령 | `python scripts/backup/backup_images.py` (명시한 경우에만 `--out {OutDir}` 추가) | 매일 지정 시각에 1회 실행 |
 | 실행 계정 | `SYSTEM` | 비밀번호 저장·입력이 필요 없고, **사용자 로그인 여부와 무관하게 실행**된다 |
 | `StartWhenAvailable` | 켜짐 | 재부팅 등으로 예약 시각을 놓쳐도 컴퓨터가 켜지는 즉시 자동으로 만회 실행한다 |
 
@@ -260,14 +308,13 @@ Docker Desktop은 로그온한 사용자 세션에서만 동작한다. 밤중에
 log in"을 켜두면 로그인 시 `restart: unless-stopped`로 컨테이너가 복구되지만, **그날의 03:00
 예약 시각은 이미 지난 뒤**다.
 
-**조치**: `download\` 폴더에 오늘 날짜 zip이 있는지 확인하고, 없으면 수동 1회 실행한다
-(A-7 참고). S3 삭제 경계인 09:00 KST 이전이면 그날 것도 정상적으로 수집된다. Windows 업데이트로
-인한 재부팅은 대개 매월 둘째 화요일(한국 시간 기준 수요일 새벽) 전후에 발생한다.
+**조치**: 기본 `--catch-up` 설정에서는 로그인 후 컨테이너가 시작되면 놓친 예약을 한 번 보충한다.
+보충 실행 로그와 `.last_success.json`을 확인한다. 다운로드할 새 객체가 없으면 ZIP이 생성되지
+않아도 성공할 수 있다. S3에서 이미 삭제된 객체는 보충 실행으로 되살릴 수 없다.
 
 > Windows 자동 로그온을 설정하면 이 문제가 근본적으로 사라지지만, **의도적으로 설정하지
 > 않는다.** 이 PC에는 AWS 프로덕션 키와 생체정보 평문(복호화 시)이 있어, 자동 로그온은 PC를
-> 물리적으로 취득한 사람에게 이 전부를 암호 없이 넘겨주는 것과 같다. 월 1회 정도의 수동 실행이
-> 훨씬 안전하다. (설치 방법 B는 이 트레이드오프 자체가 필요 없다.)
+> 물리적으로 취득한 사람에게 이 전부를 암호 없이 넘겨주는 것과 같다. 로그인 후 자동 보충 실행을 사용한다. (설치 방법 B는 이 트레이드오프 자체가 필요 없다.)
 
 ---
 
@@ -282,7 +329,7 @@ log in"을 켜두면 로그인 시 `restart: unless-stopped`로 컨테이너가 
 {customer_id}/{transaction_id}/{prefix}_{원본파일명}.enc
 ```
 
-같은 검증 세션(트랜잭션)의 여러 prefix(현재는 `id_crop`/`liveness`)가 한 폴더에 모이도록
+같은 검증 세션(트랜잭션)의 여러 prefix(예: `shadow`/`idcard_crop`/`liveness`)가 한 폴더에 모이도록
 트랜잭션 단위로 묶고, 그 안에서는 prefix를 폴더 대신 파일명 접두어로 구분한다.
 
 `customer_id`와 `transaction_id`는 S3 키(`{prefix}/{customerId}_{userId}_{transactionId}_{nano}`)
@@ -309,7 +356,7 @@ zip은 목차(central directory)를 **닫는 시점에 한 번에** 기록한다
 2. **실패해도 그때까지 받은 것은 발행된다.** 예외·`Ctrl+C`·`docker stop`·작업 끝내기(SIGTERM)
    모두 `finally`를 타고 닫은 뒤 발행한다.
 3. 전원 차단처럼 `finally`조차 못 도는 경우에만 `.part`가 남는다. **다음 실행이 시작할 때
-   그 `.part`의 목차를 재구성해 독립된 zip으로 발행하고**(`repair_zip.py` 재사용), 이번 실행은
+   그 `.part`의 목차를 재구성해 독립된 zip으로 발행하고**(`scripts/backup/repair_zip.py` 재사용), 이번 실행은
    새 아카이브로 시작한다. 이어붙이지 않는다.
 4. **인덱스는 zip을 닫은 뒤에만 기록한다.** "인덱스에는 받았다고 적혀 있는데 zip은 안 열리는"
    영구 누락이 생기지 않는다. `.part`를 발행할 때 그 안의 키를 인덱스에 반영하므로 같은
@@ -319,14 +366,14 @@ zip은 목차(central directory)를 **닫는 시점에 한 번에** 기록한다
 6. 되살리지 못한 아카이브는 절대 건드리지 않고 `{날짜}_broken_{시각}.zip`으로 보존한 뒤
    **종료코드 1**로 끝낸다. 작업 스케줄러의 "마지막 실행 결과"에 남는다.
 
-`repair_zip.py`는 선택적 도구가 아니라 **배치가 매 실행 의존하는 파일**이다. `backup_images.py`와
+`scripts/backup/repair_zip.py`는 선택적 도구가 아니라 **배치가 매 실행 의존하는 파일**이다. `backup_images.py`와
 같은 폴더에 반드시 함께 둔다. 없으면 위 3·5번이 동작하지 않는다.
 
 수동 복구가 필요하면:
 
 ```
-venv\Scripts\python repair_zip.py download\2026-08-27.zip --list        # 읽기 전용 진단
-venv\Scripts\python repair_zip.py download\2026-08-27.zip --in-place    # 목차 재구성(.bak 남김)
+venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27.zip --list        # 읽기 전용 진단
+venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27.zip --in-place    # 목차 재구성(.bak 남김)
 ```
 
 ### 부가 산출물
@@ -349,7 +396,7 @@ venv\Scripts\python repair_zip.py download\2026-08-27.zip --in-place    # 목차
 
 | 원인 | 조치 |
 |---|---|
-| `repair_zip.py`가 `backup_images.py` 옆에 없음 | **가장 흔하다.** 파일을 갖다 놓으면 다음부터는 자동 복구된다 |
+| `repair_zip.py`가 `scripts/backup/backup_images.py` 옆에 없음 | **가장 흔하다.** 파일을 갖다 놓으면 다음부터는 자동 복구된다 |
 | `.part`가 첫 항목부터 알아볼 수 없을 만큼 깨짐 | 디스크 문제를 의심한다 |
 | 재구성 도중 예외 (디스크 꽉 참 등) | 실행 로그에서 `[warn]` 줄을 확인한다 |
 
@@ -368,8 +415,8 @@ venv\Scripts\python repair_zip.py download\2026-08-27.zip --in-place    # 목차
 덮어쓰지 않기 위해서다).
 
 ```
-venv\Scripts\python repair_zip.py download\2026-08-27_broken_20260827_143237.zip --list
-venv\Scripts\python repair_zip.py download\2026-08-27_broken_20260827_143237.zip --out download\2026-08-27_9.zip
+venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27_broken_20260827_143237.zip --list
+venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27_broken_20260827_143237.zip --out download\2026-08-27_9.zip
 ```
 
 복구본 이름을 `{날짜}_9.zip`처럼 바꾸는 이유는, `_broken_` 이름 그대로는 다운스트림이 읽는
@@ -394,35 +441,25 @@ venv\Scripts\python repair_zip.py download\2026-08-27_broken_20260827_143237.zip
 감사 목적으로 스킵 상세가 필요하면 `--full-manifest`로 예전 동작을 그대로 쓸 수 있다.
 `--dry-run`은 대상 나열이 목적이므로 이 설정과 무관하게 `dry_run` 행을 전부 남긴다.
 
-### 고객사 화이트리스트
+### 고객사 필터
 
-아래 5개 고객사(`customer_id`)의 이미지만 저장한다. 목록에 없는 고객사(및 `unknown`)는
-`skipped_customer` 상태로 스킵되며, S3에서 내려받지 않고 manifest에만 기록한다. 매핑은
-`prod.default_db.customers` 테이블 조회로 확인한 값이다(2026-08-18 확정).
-
-| 고객사 | customer_id | DB `customers.name` |
-|---|---|---|
-| 네이버 | 331, 332 | 네이버_인증(국내IP), 네이버_인증(해외IP) |
-| 당근마켓 | 206, 266 | 당근마켓, 당근마켓_운영 |
-| 코스콤 | 109 | 코스콤_인증사업부 |
-| GME | 272 | GME |
-| koreapaymentservice | 255 | KoreaPaymentService |
-
-기본값은 `backup_images.py`의 `ALLOWED_CUSTOMER_IDS`에 있다. 변경이 필요하면 코드를 고치거나,
-`.env`에 `CUSTOMER_IDS=331,332,206,266,109,272,255` 형태로 쉼표구분 목록을 주거나(둘 다
-없으면 코드 기본값 사용), `--customer-ids` CLI 옵션으로 1회성으로 덮어쓸 수 있다.
+기본은 전체 고객사 다운로드이며, 고객사 ID를 식별할 수 없는 `unknown` 객체도 포함한다.
+고객사를 제한하려면 `.env` 또는 OS 환경변수에 `CUSTOMER_IDS=331,332`처럼 쉼표구분 ID를 설정한다.
+미지정 또는 빈 값이면 고객사 필터를 적용하지 않는다. OS 환경변수가 `.env`보다 우선한다.
+고객사 설정은 환경변수로만 받으며 `--customer-ids` CLI 옵션은 제공하지 않는다.
+필터에서 제외된 객체는 `skipped_customer`로 집계되고, `--full-manifest` 사용 시 CSV에도 기록된다.
 
 ### 수집 대상 prefix
 
-S3에는 폴더 개념이 없고 키 이름이 `id_crop/xxx`, `selfie/xxx` 식으로 되어 있다. `--prefixes`는
-이 키 접두어를 기준으로 대상을 선택한다.
+`PREFIXES`가 미지정 또는 빈 값이면 S3 최상위 prefix를 자동 조회하여 모두 다운로드한다.
+`shadow`, `idcard_crop`, `id_crop`, `selfie`, `liveness`, `id_card` 등 특정 이름으로 제한하지 않으며,
+버킷 루트의 객체도 포함한다. 기존 EXPIRED 제외, 기간 필터, 중복 다운로드 방지는 유지된다.
 
-| prefix | 내용 | 수집 여부 |
-|---|---|---|
-| `id_card` | 신분증 전면·원본·후면 (주민번호 포함) | 제외 — 목적 초과, 용량 큼 |
-| `id_crop` | 신분증에서 잘라낸 얼굴 | 수집 |
-| `selfie` | 실시간 셀피 | 제외 (현재 미수집) |
-| `liveness` | liveness 4프레임 zip | 수집 |
+대상을 제한하려면 `.env`에 `PREFIXES=shadow,idcard_crop,liveness`를 설정하거나
+`--prefixes shadow,idcard_crop,liveness`를 사용한다. CLI 값이 환경변수보다 우선한다.
+기존 `.env`에 제한된 `PREFIXES` 또는 `CUSTOMER_IDS`가 있으면 전체 다운로드를 위해 비우거나 제거한다.
+`scripts/backup/reconcile.py`도 prefix 미지정 시 다운로드 인덱스에서 prefix를 자동 추출하여 대조한다.
+프로젝트 루트에서 `python scripts/backup/reconcile.py --out-dir download`로 실행한다.
 
 ### 다운로드 실패 시 재시도
 
@@ -432,6 +469,20 @@ S3에는 폴더 개념이 없고 키 이름이 `id_crop/xxx`, `selfie/xxx` 식�
 그 자리에서 복구하는 것이 목적이다. 재시도로도 실패하면 manifest에 `failed`로 기록되고,
 인덱스에 남지 않으므로 다음 실행 때 다시 시도된다 — 단, 그 전에 S3 lifecycle로 삭제되면
 복구할 수 없다.
+
+### 기동 시 놓친 백업 보충 (`--catch-up`)
+
+기본 Compose 명령은 `--schedule 03:00 --catch-up`이다. 앱이 기동하면 가장 최근 예약 시각
+이후의 성공 기록을 확인하고, 기록이 없으면 즉시 한 번 실행한 뒤 매일 03:00 예약을 시작한다.
+첫 설치, 성공 기록 손상 또는 예약 시각 변경 시에도 한 번 실행한다. 며칠을 놓쳐도 한 번만 보충한다.
+이미 S3에서 삭제된 객체는 복구할 수 없다.
+
+예약 및 보충 백업이 성공하면 저장 폴더의 `.last_success.json`에 완료 시각을 원자적으로 기록한다.
+Docker에서는 `/out`에 저장되어 컨테이너 재생성 후에도 유지된다. 이미 받은 객체만 있어도 정상
+종료하면 성공이다. 수동 1회 실행은 이 기록을 갱신하지 않는다.
+실패 시 기존 성공 기록을 유지하며 다음 예약 또는 앱 재기동 때 다시 시도한다.
+보충 실행 중에는 예약 스케줄러를 시작하지 않으므로 같은 앱 안에서 백업이 겹치지 않는다.
+`--catch-up`은 `--schedule`이 필요하고, `--dry-run` 또는 0이 아닌 `--limit`과 함께 쓸 수 없다.
 
 ### 스케줄 동작 (설치 방법 A · APScheduler 내부 동작)
 
@@ -461,9 +512,8 @@ CLI 인자가 `.env` 값보다 항상 우선한다.
 | `--bucket` | S3 버킷명 (기본: `.env`의 `AWS_BUCKET_NAME`) |
 | `--aws-region` | AWS 리전 |
 | `--aws-access-key` / `--aws-secret-key` | AWS 자격증명 |
-| `--out` | 저장 루트 경로 |
-| `--prefixes` | 대상 prefix (쉼표구분) |
-| `--customer-ids` | 저장 대상 customer_id 화이트리스트 (쉼표구분) |
+| `--out` | 직접 실행 시 `OUT_DIR`보다 우선. 기본: 프로젝트 내부 `download/`, 상대경로는 프로젝트 루트 기준 |
+| `--prefixes` | 대상 prefix (쉼표구분, 미지정 또는 빈 값이면 전체) |
 | `--since` / `--until` | S3 LastModified 기간 필터 (`YYYY-MM-DD` 또는 ISO-8601) |
 | `--no-archive` | zip으로 묶지 않고 개별 파일로 저장 |
 | `--log-dir` | 실행 로그를 남길 폴더 (기본: `--out`과 같은 곳) |
@@ -472,28 +522,142 @@ CLI 인자가 `.env` 값보다 항상 우선한다.
 | `--limit N` | 처리 개수 제한 (테스트용). 0=무제한 |
 | `--run-tag` | 이번 실행 결과를 담을 하위 폴더/파일명 (기본: 오늘 날짜) |
 | `--dry-run` | 다운로드 없이 대상만 나열 |
+| `--catch-up` | 앱 기동 시 놓친 예약을 한 번 보충 (`--schedule` 필수) |
 | `--schedule HH:MM` | 매일 그 시각에 실행하며 상주 (설치 방법 A에서만 사용). 미지정 시 1회 실행 후 종료 |
-| `--env-file` | 로드할 `.env` 파일 경로 (기본: 스크립트와 같은 폴더의 `.env`) |
+| `--env-file` | 로드할 `.env` 파일 경로 (기본: 프로젝트 루트의 `.env`) |
 
 ---
 
 ## 복호화 도구 (decrypt.py)
 
-배치(`backup_images.py`)는 복호화를 수행하지 않고 암호화 원본만 저장한다. 복호화가 필요하면
-별도 도구 `decrypt.py`를 사용한다 — 사용법은 [DECRYPT_README.md](DECRYPT_README.md) 참고.
+배치 도구는 S3 객체를 복호화하지 않고 암호화된 원본 `.enc` 파일로 저장한다.
+`scripts/decrypt/decrypt.py`는 ZIP 파일이나 `.enc` 파일이 든 폴더를 읽어 원본 이미지로 복호화한다.
+
+### 지원하는 암호화 형식
+
+| 저장 형식 | 판별 방법 | 키 |
+|---|---|---|
+| 기존 AES-CBC | `{aes-gcm-v1}` marker가 없음 | `DB_HEX_SECRET_KEY` 문자열의 UTF-8 바이트 |
+| AES-256-GCM v1 | `{aes-gcm-v1}` marker로 시작 | `STORAGE_GCM_V1_KEY`를 Base64 decode한 32바이트 |
+
+GCM 객체는 `{aes-gcm-v1} || nonce(12B) || ciphertext || tag(16B)` 형식이다.
+marker는 AAD로도 검증하므로 marker, 암호문 또는 인증 태그가 바뀌면 복호화에 실패한다.
+도구는 marker를 확인해 CBC와 GCM 복호화를 자동으로 선택한다.
+
+### 준비 및 키 설정
+
+Python 3와 `pycryptodome`, `python-dotenv`가 필요하다.
+
+```powershell
+python -m pip install pycryptodome python-dotenv
+```
+
+프로젝트 루트의 `.env`에 사용하는 형식의 키를 설정한다. 기존 객체와 신규 객체가 섞여 있다면
+두 키가 모두 필요하다.
+
+```dotenv
+DB_HEX_SECRET_KEY=<기존 AES-CBC 평문 키>
+STORAGE_GCM_V1_KEY=<Base64로 인코딩된 32바이트 AES-GCM 키>
+```
+
+`STORAGE_GCM_V1_KEY`는 CLI로 전달할 수 없으며 `.env` 또는 OS 환경변수에서만 읽는다.
+`DB_HEX_SECRET_KEY`는 `.env`/환경변수 또는 `--hex-secret-key`로 전달할 수 있고,
+CLI 값이 환경변수보다 우선한다. 키가 포함된 `.env`는 공유하거나 저장소에 커밋하지 않는다.
+
+백업·복호화 스크립트는 `python-dotenv`로 프로젝트 루트의 `.env`를 읽는다.
+OS 환경변수를 덮어쓰지 않으며, 키 값의 `${...}` 변수 치환은 하지 않는다.
+다른 파일을 사용하려면 `--env-file`로 지정한다.
+
+### CLI 사용법
+
+프로젝트 루트에 고정된 `decrypted/` 폴더는 없다. 복호화 결과는 `--out`으로 지정한 경로에 생성된다.
+테스트 자료는 `test_data/encrypted_images/`, 결과는 `test_data/decrypted_images/`를 사용한다.
+
+프로젝트 루트에서 실행한다.
+
+```powershell
+python scripts/decrypt/decrypt.py <ZIP 또는 폴더> --out <출력 폴더>
+```
+
+예:
+
+```powershell
+python scripts/decrypt/decrypt.py C:\받은파일\2026-08-06.zip --out C:\받은파일\decrypted
+```
+
+| 인자·옵션 | 필수 여부 | 설명 |
+|---|---|---|
+| `zip_or_dir` | 필수 | ZIP 파일 또는 `.enc` 파일이 든 폴더 |
+| `--out` | 필수 | 복호화 파일을 저장할 폴더. 상대경로는 현재 작업 폴더 기준 |
+| `--hex-secret-key` | 조건부 | 기존 CBC 객체의 키. 없으면 `DB_HEX_SECRET_KEY` 사용 |
+| `--pattern` | 선택 | 처리할 파일 패턴. 기본값 `*.enc` |
+| `--env-file` | 선택 | env 파일 경로. 기본값은 프로젝트 루트의 `.env` |
+
+한 파일의 복호화가 실패해도 배치 처리는 다음 파일로 계속된다. 종료 요약의 `failed`에서
+실패 건수를 확인할 수 있으며, 하나 이상 실패하면 종료 코드는 1이다.
+
+```text
+=== 요약 ===
+  decrypted: 4
+  failed: 0
+  저장 위치: C:\받은파일\decrypted
+```
+
+### Python 모듈로 사용
+
+`decrypt_one_image()`는 ZIP 내부의 한 파일만 읽고,
+`iter_decrypted_images()`는 ZIP이나 폴더 전체를 순회한다. 두 함수 모두 복호화된 bytes를
+반환하므로 호출자가 바로 처리하면 평문 파일을 디스크에 남기지 않을 수 있다.
+
+```python
+import os
+
+from scripts.decrypt.decrypt import decrypt_one_image, iter_decrypted_images
+
+legacy_decrypt_key = os.environ["DB_HEX_SECRET_KEY"]
+
+for name, result in iter_decrypted_images(zip_path, legacy_decrypt_key):
+    if isinstance(result, Exception):
+        print(f"{name}: {result}")
+        continue
+    run_deepfake_check(result)
+
+data = decrypt_one_image(
+    zip_path,
+    "255/1699999999-2233445566/selfie.enc",
+    legacy_decrypt_key,
+)
+```
+
+`decrypt_one_image()`의 예외는 호출자에게 전달된다. `iter_decrypted_images()`는 개별 파일의
+`ValueError` 또는 `KeyError`를 잡아 `(파일명, 예외)` 형태로 반환하고 다음 파일을 처리한다.
+
+### 문제 해결
+
+| 증상 | 원인·조치 |
+|---|---|
+| `pycryptodome 가 필요합니다` | `python -m pip install pycryptodome python-dotenv`을 실행한다. |
+| `DB_HEX_SECRET_KEY가 필요합니다` | 기존 CBC 키를 `.env`에 설정하거나 `--hex-secret-key`로 전달한다. |
+| `STORAGE_GCM_V1_KEY가 필요합니다` | 신규 GCM 키를 `.env` 또는 OS 환경변수에 설정한다. |
+| `Base64 형식` 또는 `32바이트` 오류 | GCM 키가 Base64 문자열이고 decode 결과가 정확히 32바이트인지 확인한다. |
+| `MAC check failed` | GCM 키가 다르거나 marker·nonce·암호문·태그가 손상됐다. |
+| 결과 위치를 찾을 수 없음 | `--out`에 절대경로를 지정한다. |
+
+복호화 결과에는 얼굴 이미지 등 개인정보 원본이 포함될 수 있다. 사용이 끝나면 승인된 보관·파기
+절차에 따라 처리한다.
 
 ---
 
 ## 다른 환경으로 옮기기
 
-**설치 방법 A (Docker)**: `tool/` 폴더를 복사하고 두 가지만 맞춘다.
+**설치 방법 A (Docker)**: 프로젝트 루트의 배포 파일과 `scripts/backup/` 폴더를 함께 복사하고 두 가지만 맞춘다.
 1. `.env`를 그 환경 것으로 새로 작성한다 (키 값은 복사하지 않는다)
-2. `docker-compose.yml`의 volume 경로를 그 환경의 저장 위치로 수정한다
+2. `.env`의 `OUT_DIR`을 저장 위치로 설정한다 (기본: `./download`)
 
 리눅스 서버에서는 절전·로그온 세션 개념이 없으므로 ["필수 설정" 섹션](#필수-설정-pc가-예약-시각에-켜져-있어야-함)과
 "재부팅된 날의 추가 조치" 항목이 모두 해당 없음이 된다. `docker compose up -d` 실행 한 번으로 끝난다.
 
-**설치 방법 B (작업 스케줄러)**: `tool/` 폴더를 복사하고 [설치 방법 B](#설치-방법-b--docker-없이-windows-작업-스케줄러-사용)를
+**설치 방법 B (작업 스케줄러)**: 프로젝트 루트의 설정 파일과 `scripts/backup/`, `scripts/window_setup/` 폴더를 복사하고 [설치 방법 B](#설치-방법-b--docker-없이-windows-작업-스케줄러-사용)를
 그 PC에서 처음부터 다시 수행한다(`.env` 새로 작성 포함).
 
 ---
@@ -504,8 +668,8 @@ CLI 인자가 `.env` 값보다 항상 우선한다.
 |---|---|---|
 | 매일 03:00에 실행됐는데 이미지가 안 받아짐 | `TZ` 환경변수 누락으로 스케줄이 UTC로 해석됨 (`03:00`이 실제로는 12:00 KST에 실행, 삭제 경계 09:00 KST를 이미 넘김) | `docker-compose.yml`에 `TZ: Asia/Seoul` 있는지 확인 (설치 방법 A만 해당) |
 | `docker compose build` 시 `401 Unauthorized` | 만료된 Docker Hub 로그인 자격증명 | `docker logout` 후 재시도. 로그인 자체는 필요 없음(공개 이미지) |
-| zip이 "손상된 파일"로 안 열림 (manifest에는 `downloaded`로 찍혀 있음) | 목차가 기록되기 전에 프로세스가 죽음. 이미지 본문은 파일 안에 그대로 있다 | `python repair_zip.py {깨진파일} --in-place` 로 목차를 재구성한다. 복구 전에 `.downloaded_keys.txt`를 먼저 백업할 것 |
-| `download/`에 `{날짜}.zip.part`가 남아 있음 | 강제 종료(전원 차단 등)로 중단된 실행 | 다음 실행이 자동 복구한다. 급하면 `python repair_zip.py {날짜}.zip.part --out {날짜}.zip` |
+| zip이 "손상된 파일"로 안 열림 (manifest에는 `downloaded`로 찍혀 있음) | 목차가 기록되기 전에 프로세스가 죽음. 이미지 본문은 파일 안에 그대로 있다 | `python scripts/backup/repair_zip.py {깨진파일} --in-place`로 목차를 재구성한다. 복구 전에 `.downloaded_keys.txt`를 먼저 백업할 것 |
+| `download/`에 `{날짜}.zip.part`가 남아 있음 | 강제 종료(전원 차단 등)로 중단된 실행 | 다음 실행이 자동 복구한다. 급하면 `python scripts/backup/repair_zip.py {날짜}.zip.part --out {날짜}.zip` |
 | 갑자기 전량 재다운로드가 시작됨 | `download/.downloaded_keys.txt` 인덱스 파일이 삭제됨 | 의도한 것이 아니라면 백업에서 복구. 없으면 재다운로드를 기다리는 수밖에 없음 |
 | `>` 로 리다이렉트해 저장한 zip/이미지 등 바이너리 파일이 깨져 있음 (`.ps1` 스크립트 실행 자체와는 무관 — `setup_task_scheduler.ps1`은 반드시 PowerShell로 실행) | PowerShell의 `>` 리다이렉트는 텍스트 인코딩을 거치므로 바이너리 데이터를 깨뜨림 | 바이너리 파일을 다룰 땐 `>` 대신 Git Bash 또는 cmd 사용. PowerShell 자체를 쓰지 말라는 뜻이 아님 |
 | Windows 콘솔에서 직접 실행 시 한글/특수문자 깨짐(`UnicodeEncodeError`) | 콘솔 인코딩(cp949)과 로그 인코딩(UTF-8) 불일치 | Docker(설치 방법 A)에서는 발생하지 않음. venv로 직접 실행할 경우 환경변수 `PYTHONIOENCODING=utf-8` 설정 |
@@ -513,9 +677,9 @@ CLI 인자가 `.env` 값보다 항상 우선한다.
 
 ## 제한 사항
 
-- **복호화 기능은 배치에 포함되어 있지 않다.** 필요한 개발자가 그때그때 `decrypt.py`를
-  개별적으로 실행한다(["복호화 도구" 섹션](#복호화-도구-decryptpy) 참고). 배치 실행 환경에는
-  `DB_HEX_SECRET_KEY`를 두지 않는다.
+- **복호화 기능은 배치에 포함되어 있지 않다.** 필요한 개발자가 그때그때 `scripts/decrypt/decrypt.py`를
+  개별적으로 실행한다 (["복호화 도구" 섹션](#복호화-도구-decryptpy) 참고). 복호화 키는 공용
+  `.env`의 `DB_HEX_SECRET_KEY`와 `STORAGE_GCM_V1_KEY`로 설정할 수 있다.
 - **디스크 여유 공간 확인 로직이 없다.** 저장 위치의 여유 공간이 부족해도 다운로드를 계속
   시도한다.
 - **로컬 산출물(`download/`)의 보관기간 파기 기능이 없다.** 별도 프로세스에서 처리하기로
