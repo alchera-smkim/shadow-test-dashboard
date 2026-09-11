@@ -59,8 +59,16 @@ S3_image_download/            # 프로젝트 루트
 ├── .gitignore
 ├── .env                      # 로컬 설정, Git에 포함하지 않음
 ├── README.md
-├── download/                # 백업 결과, 컨테이너 /out에 연결
-└── test_data/               # 로컬 테스트 이미지 및 결과
+├── download/                 # 백업 결과, 컨테이너 /out에 연결
+│   ├── 2026-09-10.zip         # 첫 번째 암호화 원본 백업
+│   ├── 2026-09-10_2.zip       # 같은 날 두 번째 암호화 원본 백업
+│   ├── .downloaded_keys.txt # 중복 다운로드 방지 인덱스
+│   └── logs/
+│       ├── 2026-09-10_backup.log
+│       ├── 2026-09-10_file_results.csv
+│       ├── 2026-09-10_2_backup.log
+│       └── 2026-09-10_2_file_results.csv
+└── test_data/                # 로컬 테스트 이미지 및 결과
     ├── original_images/     # 원본 테스트 이미지
     ├── encrypted_images/    # 기존 AES-CBC 테스트 이미지 (.enc)
     ├── new_encrypted_images/ # AES-GCM v1 테스트 이미지 (.enc)
@@ -129,7 +137,7 @@ STORAGE_GCM_V1_KEY=Base64로_인코딩된_32바이트_GCM_키
 
 Compose 명령은 모두 프로젝트 루트에서 실행한다. Linux에서는 `cd ~/s3-backup` 후 같은 명령을 사용한다.
 이전 `../download`에 백업이 있다면 `.env`의 `OUT_DIR`로 해당 경로를 유지하거나,
-백업을 중지하고 인덱스·ZIP·manifest를 포함한 저장 폴더 전체를 새 위치로 옮긴 뒤 시작한다.
+백업을 중지하고 인덱스·ZIP·`logs/`를 포함한 저장 폴더 전체를 새 위치로 옮긴 뒤 시작한다.
 
 ```powershell
 cd C:\S3_download
@@ -333,7 +341,7 @@ log in"을 켜두면 로그인 시 `restart: unless-stopped`로 컨테이너가 
 트랜잭션 단위로 묶고, 그 안에서는 prefix를 폴더 대신 파일명 접두어로 구분한다.
 
 `customer_id`와 `transaction_id`는 S3 키(`{prefix}/{customerId}_{userId}_{transactionId}_{nano}`)
-에서 추출한다. `customer_id`는 DB 스키마 `kyc{id}`의 id와 동일한 값이며, manifest의
+에서 추출한다. `customer_id`는 DB 스키마 `kyc{id}`의 id와 동일한 값이며, 파일별 처리 결과 CSV의
 `customer_id` 열과 일치한다. `transactionId` 필드가 없는 이전 포맷이나, 구분자가 아예 없는
 레거시 데이터(SHA-256 해시 형태)는 해당 값이 `unknown`으로 기록된다.
 
@@ -345,25 +353,34 @@ log in"을 켜두면 로그인 시 `restart: unless-stopped`로 컨테이너가 
 이어붙이는 순간 목차가 새로 쓰이면서 기존 항목이 파일 안에 남은 채 목차에서 빠지는(=보이지
 않는) 사고가 나기 때문이다. 받은 게 없는 실행은 빈 zip을 만들지 않는다.
 
+각 실행의 ZIP, 백업 로그, 파일별 처리 결과는 확장자 앞 이름을 동일하게 사용한다. 예를 들어
+`2026-09-10_2.zip`과 연결된 파일은 `logs/2026-09-10_2_backup.log`,
+`logs/2026-09-10_2_file_results.csv`다. 같은 날짜에 여러 번 실행해도 어느 ZIP의 기록인지
+파일 이름만 보고 확인할 수 있다.
+
+받은 파일이 없어 ZIP이 생기지 않은 실행은 `{날짜}[_N]_no_files_{시각}`, ZIP을 만들기 전에
+실패한 실행은 `{날짜}[_N]_failed_{시각}`을 로그와 CSV의 공통 이름으로 사용한다.
+
 ### 중단과 복구
 
 zip은 목차(central directory)를 **닫는 시점에 한 번에** 기록한다. 쓰는 도중 프로세스가 죽으면
 이미지 본문은 디스크에 다 남아있어도 목차가 없어 파일 전체가 "손상됨"으로 열리지 않는다.
 배치는 이를 다음 장치로 막는다.
 
-1. **작업 중에는 `{날짜}.zip.part`에 쓰고**, 닫은 뒤에만 `{날짜}.zip`으로 원자 교체한다.
+1. **작업 중에는 `{날짜}[_N].zip.part`에 쓰고**, 닫은 뒤에만 같은 이름의 `{날짜}[_N].zip`으로 원자 교체한다.
    즉 **`.zip` 이름을 가진 파일은 항상 열린다.** 쓰다 만 파일이 다운스트림에 노출되지 않는다.
 2. **실패해도 그때까지 받은 것은 발행된다.** 예외·`Ctrl+C`·`docker stop`·작업 끝내기(SIGTERM)
    모두 `finally`를 타고 닫은 뒤 발행한다.
 3. 전원 차단처럼 `finally`조차 못 도는 경우에만 `.part`가 남는다. **다음 실행이 시작할 때
-   그 `.part`의 목차를 재구성해 독립된 zip으로 발행하고**(`scripts/backup/repair_zip.py` 재사용), 이번 실행은
-   새 아카이브로 시작한다. 이어붙이지 않는다.
+   그 `.part`의 목차를 재구성해 같은 번호의 독립된 zip으로 발행하고**(`scripts/backup/repair_zip.py` 재사용),
+   이번 실행은 다음 번호의 새 아카이브로 시작한다. 예를 들어 `2026-09-10_2.zip.part`를 복구하면
+   복구본은 `2026-09-10_2.zip`, 새 실행 결과는 `2026-09-10_3.zip`이 된다.
 4. **인덱스는 zip을 닫은 뒤에만 기록한다.** "인덱스에는 받았다고 적혀 있는데 zip은 안 열리는"
    영구 누락이 생기지 않는다. `.part`를 발행할 때 그 안의 키를 인덱스에 반영하므로 같은
    객체를 다시 받지도 않는다.
 5. 발행된 오늘자 zip 중 목차가 깨진 게 있으면(구버전이 남긴 것 포함) 실행 시작 시
    **목차만 재구성한다.** 발행본에는 append하지 않으므로 안전하다.
-6. 되살리지 못한 아카이브는 절대 건드리지 않고 `{날짜}_broken_{시각}.zip`으로 보존한 뒤
+6. 되살리지 못한 아카이브는 절대 건드리지 않고 `{날짜}[_N]_broken_{시각}.zip`으로 보존한 뒤
    **종료코드 1**로 끝낸다. 작업 스케줄러의 "마지막 실행 결과"에 남는다.
 
 `scripts/backup/repair_zip.py`는 선택적 도구가 아니라 **배치가 매 실행 의존하는 파일**이다. `backup_images.py`와
@@ -380,15 +397,20 @@ venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27.zip --in-pl
 
 | 파일 | 내용 |
 |---|---|
-| `download/{날짜}_manifest_{시각}.csv` | 실행별 감사로그. **그 실행에서 실제로 일어난 일만** 남는다 — `downloaded`와 `failed:*`. zip 밖에 있어 zip을 열지 않고도 확인 가능 |
-| `download/{날짜}_run_{시각}.log` | 실행 로그. `[recover]`·`[retry]`·`[fail]`·요약이 시각과 함께 남는다. `--log-dir`로 위치 변경, `--no-log`로 끄기 |
+| `download/logs/{ZIP이름}_backup.log` | 백업 실행 로그. `[복구]`·`[재시도]`·`[다운로드 실패]`·결과 집계가 남는다. `--no-log`로 생성을 끌 수 있다 |
+| `download/logs/{ZIP이름}_file_results.csv` | 파일별 처리 결과. **그 실행에서 실제로 일어난 일만** 남는다 — `downloaded`와 `failed:*`. ZIP을 열지 않고도 확인 가능 |
 | `download/.downloaded_keys.txt` | 다운로드 인덱스. 이미 받은 S3 키는 건너뛴다. 삭제 시 전량 재다운로드된다 |
-| `download/{날짜}.zip.part` | 작업 중인 임시 아카이브. 실행이 끝나면 사라진다. 남아 있으면 강제 종료된 실행이 있다는 뜻 |
-| `download/{날짜}_broken_{시각}.zip` | 강제 종료된 실행이 남긴 `.part`를 목차 재구성에 실패해 그대로 보존한 것. **대개는 중복본이라 지워도 되지만**, 확인 절차는 아래 참고 |
+| `download/{날짜}[_N].zip.part` | 작업 중인 임시 아카이브. ZIP·로그·CSV와 같은 실행 번호를 사용한다. 정상 종료하면 사라진다 |
+| `download/{날짜}[_N]_broken_{시각}.zip` | 강제 종료된 실행이 남긴 `.part`를 목차 재구성에 실패해 그대로 보존한 것. **대개는 중복본이라 지워도 되지만**, 확인 절차는 아래 참고 |
 
-### `{날짜}_broken_{시각}.zip`이 생겼다면
+`--log-dir`를 지정하지 않으면 로그와 CSV는 항상 `download/logs/`에 저장된다. 상대경로를 지정하면
+`--out` 경로를 기준으로 해석한다. 구버전이 `download/` 루트에 만든 `*_run_*.log`와
+`*_manifest_*.csv`는 다음 실행 때 실제 ZIP 이름을 기준으로 새 이름을 붙여 `logs/`로 자동 이동한다.
+ZIP이 없는 구형 실행은 `{날짜}_{시각}_legacy` 이름으로 구분한다.
 
-**무엇이 되살아나지 못했나** — 앞선 실행이 강제 종료(전원 차단 등)되면서 남긴 `{날짜}.zip.part`다.
+### `{날짜}[_N]_broken_{시각}.zip`이 생겼다면
+
+**무엇이 되살아나지 못했나** — 앞선 실행이 강제 종료(전원 차단 등)되면서 남긴 `{날짜}[_N].zip.part`다.
 다음 실행이 시작할 때 목차를 재구성해 정상 zip으로 발행하려 했는데 그게 실패해서, 건드리지 않고
 이름만 바꿔 보존한 것이다. 확장자는 `.zip`이지만 **열리지 않는다.**
 
@@ -398,15 +420,15 @@ venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27.zip --in-pl
 |---|---|
 | `repair_zip.py`가 `scripts/backup/backup_images.py` 옆에 없음 | **가장 흔하다.** 파일을 갖다 놓으면 다음부터는 자동 복구된다 |
 | `.part`가 첫 항목부터 알아볼 수 없을 만큼 깨짐 | 디스크 문제를 의심한다 |
-| 재구성 도중 예외 (디스크 꽉 참 등) | 실행 로그에서 `[warn]` 줄을 확인한다 |
+| 재구성 도중 예외 (디스크 꽉 참 등) | 실행 로그에서 `[경고]` 줄을 확인한다 |
 
 **데이터가 날아간 건 아니다.** 인덱스는 zip이 발행된 뒤에만 기록하므로, 남아있던 `.part` 안의 키는
 인덱스에 없다. 즉 **그 실행이 같은 객체를 S3에서 전부 다시 받는다.** 보통 이 파일은 중복본이다.
 
 **단, S3 lifecycle이 이미 그 객체를 지웠다면** 재다운로드가 실패하고 이 파일이 유일본이 된다.
-구분은 같은 실행의 manifest로 한다.
+구분은 같은 실행의 파일별 처리 결과 CSV로 한다.
 
-| manifest | 의미 |
+| 파일별 처리 결과 | 의미 |
 |---|---|
 | 전부 `downloaded` | 다시 받아졌다 → 이 파일은 중복본. 지워도 된다 |
 | `failed:NoSuchKey` 등이 있음 | S3에 이미 없다 → **이 파일이 유일본. 복구 필수** |
@@ -423,22 +445,22 @@ venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27_broken_2026
 `{날짜}[_N].zip` 규칙에 걸리지 않기 때문이다. 배치가 만드는 `_2`, `_3`과 겹치지 않게 큰 번호를 쓴다.
 
 발견 경로는 **종료코드 1**이다. 작업 스케줄러의 "마지막 실행 결과"가 0이 아니면 그날
-실행 로그에서 `[recover] !!` 줄을 확인한다.
+실행 로그에서 `[복구] !!` 줄을 확인한다.
 
-### manifest에 무엇이 남나
+### 파일별 처리 결과 CSV에 무엇이 남나
 
 `downloaded`와 `failed:*` 행만 남는다. `skipped_customer` 같은 스킵 항목은 **매 실행마다 버킷
 전량이 다시 나열되는 셈**이라, 어제와 똑같은 내용이 매일 새 파일로 쌓이고 정작 봐야 할 `failed`
-행이 그 안에 묻힌다. 스킵 건수는 실행 로그의 `=== 요약 ===` 블록에 집계로 남는다.
+행이 그 안에 묻힌다. 스킵 건수는 실행 로그의 `=== 다운로드 결과 ===` 블록에 집계로 남는다.
 
 객체 5,000개(화이트리스트 대상 4%) 기준 실측:
 
 | | 크기 | 행 수 |
 |---|---|---|
 | 기본 | 17KB | 200행 (`downloaded` 200) |
-| `--full-manifest` | 457KB | 5,000행 (`downloaded` 200 + `skipped_customer` 4,800) |
+| `--full-results` | 457KB | 5,000행 (`downloaded` 200 + `skipped_customer` 4,800) |
 
-감사 목적으로 스킵 상세가 필요하면 `--full-manifest`로 예전 동작을 그대로 쓸 수 있다.
+감사 목적으로 스킵 상세가 필요하면 `--full-results`를 사용한다. 기존 `--full-manifest`도 호환 옵션으로 동작한다.
 `--dry-run`은 대상 나열이 목적이므로 이 설정과 무관하게 `dry_run` 행을 전부 남긴다.
 
 ### 고객사 필터
@@ -447,7 +469,7 @@ venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27_broken_2026
 고객사를 제한하려면 `.env` 또는 OS 환경변수에 `CUSTOMER_IDS=331,332`처럼 쉼표구분 ID를 설정한다.
 미지정 또는 빈 값이면 고객사 필터를 적용하지 않는다. OS 환경변수가 `.env`보다 우선한다.
 고객사 설정은 환경변수로만 받으며 `--customer-ids` CLI 옵션은 제공하지 않는다.
-필터에서 제외된 객체는 `skipped_customer`로 집계되고, `--full-manifest` 사용 시 CSV에도 기록된다.
+필터에서 제외된 객체는 `skipped_customer`로 집계되고, `--full-results` 사용 시 CSV에도 기록된다.
 
 ### 수집 대상 prefix
 
@@ -466,7 +488,7 @@ venv\Scripts\python scripts/backup/repair_zip.py download\2026-08-27_broken_2026
 객체 하나(`get_object`)의 다운로드가 실패하면 같은 실행 안에서 즉시 최대 3회까지 재시도한다
 (2초 → 4초 지수 백오프). 다음 예약 실행(다음날 03:00)까지 기다리는 것은 S3 삭제 경계
 (09:00 KST)를 이미 넘긴 뒤이므로, 네트워크 순간 끊김이나 S3 측 일시적 오류(5xx) 같은 문제를
-그 자리에서 복구하는 것이 목적이다. 재시도로도 실패하면 manifest에 `failed`로 기록되고,
+그 자리에서 복구하는 것이 목적이다. 재시도로도 실패하면 파일별 처리 결과 CSV에 `failed`로 기록되고,
 인덱스에 남지 않으므로 다음 실행 때 다시 시도된다 — 단, 그 전에 S3 lifecycle로 삭제되면
 복구할 수 없다.
 
@@ -516,9 +538,9 @@ CLI 인자가 `.env` 값보다 항상 우선한다.
 | `--prefixes` | 대상 prefix (쉼표구분, 미지정 또는 빈 값이면 전체) |
 | `--since` / `--until` | S3 LastModified 기간 필터 (`YYYY-MM-DD` 또는 ISO-8601) |
 | `--no-archive` | zip으로 묶지 않고 개별 파일로 저장 |
-| `--log-dir` | 실행 로그를 남길 폴더 (기본: `--out`과 같은 곳) |
+| `--log-dir` | 백업 로그와 파일별 처리 결과 CSV 폴더. 기본: `--out/logs`, 상대경로는 `--out` 기준 |
 | `--no-log` | 실행 로그 파일을 만들지 않는다 |
-| `--full-manifest` | manifest에 `skipped_*` 행까지 전부 남긴다 (기본: `downloaded`/`failed`만) |
+| `--full-results` | 파일별 처리 결과 CSV에 `skipped_*` 행까지 전부 남긴다 (기본: `downloaded`/`failed`만, `--full-manifest`도 호환 지원) |
 | `--limit N` | 처리 개수 제한 (테스트용). 0=무제한 |
 | `--run-tag` | 이번 실행 결과를 담을 하위 폴더/파일명 (기본: 오늘 날짜) |
 | `--dry-run` | 다운로드 없이 대상만 나열 |
@@ -668,8 +690,8 @@ data = decrypt_one_image(
 |---|---|---|
 | 매일 03:00에 실행됐는데 이미지가 안 받아짐 | `TZ` 환경변수 누락으로 스케줄이 UTC로 해석됨 (`03:00`이 실제로는 12:00 KST에 실행, 삭제 경계 09:00 KST를 이미 넘김) | `docker-compose.yml`에 `TZ: Asia/Seoul` 있는지 확인 (설치 방법 A만 해당) |
 | `docker compose build` 시 `401 Unauthorized` | 만료된 Docker Hub 로그인 자격증명 | `docker logout` 후 재시도. 로그인 자체는 필요 없음(공개 이미지) |
-| zip이 "손상된 파일"로 안 열림 (manifest에는 `downloaded`로 찍혀 있음) | 목차가 기록되기 전에 프로세스가 죽음. 이미지 본문은 파일 안에 그대로 있다 | `python scripts/backup/repair_zip.py {깨진파일} --in-place`로 목차를 재구성한다. 복구 전에 `.downloaded_keys.txt`를 먼저 백업할 것 |
-| `download/`에 `{날짜}.zip.part`가 남아 있음 | 강제 종료(전원 차단 등)로 중단된 실행 | 다음 실행이 자동 복구한다. 급하면 `python scripts/backup/repair_zip.py {날짜}.zip.part --out {날짜}.zip` |
+| zip이 "손상된 파일"로 안 열림 (파일별 처리 결과에는 `downloaded`로 기록됨) | 목차가 기록되기 전에 프로세스가 죽음. 이미지 본문은 파일 안에 그대로 있다 | `python scripts/backup/repair_zip.py {깨진파일} --in-place`로 목차를 재구성한다. 복구 전에 `.downloaded_keys.txt`를 먼저 백업할 것 |
+| `download/`에 `{날짜}[_N].zip.part`가 남아 있음 | 강제 종료(전원 차단 등)로 중단된 실행 | 다음 실행이 같은 번호의 ZIP으로 자동 복구한다. 급하면 `python scripts/backup/repair_zip.py {날짜}[_N].zip.part --out {날짜}[_N].zip` |
 | 갑자기 전량 재다운로드가 시작됨 | `download/.downloaded_keys.txt` 인덱스 파일이 삭제됨 | 의도한 것이 아니라면 백업에서 복구. 없으면 재다운로드를 기다리는 수밖에 없음 |
 | `>` 로 리다이렉트해 저장한 zip/이미지 등 바이너리 파일이 깨져 있음 (`.ps1` 스크립트 실행 자체와는 무관 — `setup_task_scheduler.ps1`은 반드시 PowerShell로 실행) | PowerShell의 `>` 리다이렉트는 텍스트 인코딩을 거치므로 바이너리 데이터를 깨뜨림 | 바이너리 파일을 다룰 땐 `>` 대신 Git Bash 또는 cmd 사용. PowerShell 자체를 쓰지 말라는 뜻이 아님 |
 | Windows 콘솔에서 직접 실행 시 한글/특수문자 깨짐(`UnicodeEncodeError`) | 콘솔 인코딩(cp949)과 로그 인코딩(UTF-8) 불일치 | Docker(설치 방법 A)에서는 발생하지 않음. venv로 직접 실행할 경우 환경변수 `PYTHONIOENCODING=utf-8` 설정 |
