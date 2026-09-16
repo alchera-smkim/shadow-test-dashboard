@@ -1,11 +1,16 @@
-# 배포에 필요한 파일만 빌드 컨텍스트에 포함
-*
-!Dockerfile
-!requirements.txt
-!scripts/
-scripts/*
-!scripts/backup/
-scripts/backup/*
-!scripts/backup/backup_images.py
-!scripts/backup/repair_zip.py
-!scripts/backup/reconcile.py
+.git
+.gitignore
+.env
+.env.*
+.DS_Store
+data/
+download/
+logs/
+ssh/
+scripts/
+tests/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+README.md
+docker-compose.yml

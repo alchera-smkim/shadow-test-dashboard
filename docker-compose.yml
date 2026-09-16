@@ -1,15 +1,30 @@
 services:
-  backup:
+  shadow-dashboard:
     build: .
-    image: alcheradev/ekyc_s3_download:v2.0.0
-    container_name: ekyc_s3_download
+    image: alcheradev/shadow-dashboard:v3.0.2
+    container_name: shadow-dashboard
     restart: unless-stopped
     env_file: .env
     environment:
-      OUT_DIR: /out
+      APP_DATA_DIR: /data
+      LOCAL_DB_PATH: /data/shadow.db
+      SHADOW_BACKUP_DIR: /data/images
+      SHADOW_LEGACY_BACKUP_DIRS: /legacy-images
+      OUT_DIR: /data/images
+      DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_PORT: 8765
       TZ: Asia/Seoul
-    command: ["--schedule", "03:00", "--catch-up"]
+    ports:
+      - "${DASHBOARD_PORT:-8765}:8765"
     volumes:
       - type: bind
-        source: ${OUT_DIR:-./download}
-        target: /out
+        source: ${DATA_DIR:-./data}
+        target: /data
+      - type: bind
+        source: ${LEGACY_IMAGE_DIR:-./download}
+        target: /legacy-images
+        read_only: true
+      - type: bind
+        source: ${BASTION_SSH_DIR:-./ssh}
+        target: /run/ssh
+        read_only: true

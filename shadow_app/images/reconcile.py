@@ -5,7 +5,7 @@
 
 인덱스에 '받았다'고 적혀 있는데 어느 zip 에도 없는 키를 찾아낸다. 그런 키는 배치가
 skipped_exists 로 건너뛰기 때문에 영영 다시 받지 않는다 — 조용한 누락이다.
-(구버전 backup_images.py 가 zip 을 닫기 전에 인덱스를 기록하던 시절의 잔재)
+(구버전 backup.py가 zip을 닫기 전에 인덱스를 기록하던 시절의 잔재)
 
 --fix 를 주면 그 키들을 인덱스에서 빼서 다음 실행이 다시 받게 한다.
 인덱스는 손대기 전에 .bak 으로 백업한다.
@@ -13,8 +13,8 @@ skipped_exists 로 건너뛰기 때문에 영영 다시 받지 않는다 — 조
 깨진 zip 도 읽는다(repair_zip.scan_members 사용, 파일은 건드리지 않음).
 
 사용 예:
-    python scripts/backup/reconcile.py --out-dir "C:\\...\\images"
-    python scripts/backup/reconcile.py --out-dir "C:\\...\\images" --fix
+    python shadow_app/images/reconcile.py --out-dir "C:\\...\\images"
+    python shadow_app/images/reconcile.py --out-dir "C:\\...\\images" --fix
 """
 
 import argparse

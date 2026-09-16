@@ -53,10 +53,16 @@ def parse_customer_id(key: str) -> str:
 
 
 # object key basename에서 transactionId 추출
+# 일반:  '{customerId}_{userId}_{transactionId}_{nano}.ext'
+# shadow: '{customerId}_{transactionId}_{fileId}.bin'
 def parse_transaction_id(key: str) -> str:
     basename = key.rsplit("/", 1)[-1]
     parts = basename.split("_")
-    return parts[2] if len(parts) >= 4 and parts[0].isdigit() else "unknown"
+    if not parts[0].isdigit():
+        return "unknown"
+    if key.split("/", 1)[0] == "shadow" and len(parts) >= 3:
+        return parts[1]
+    return parts[2] if len(parts) >= 4 else "unknown"
 
 
 # --since/--until 값(YYYY-MM-DD 또는 ISO-8601)을 tz-aware(UTC) datetime 으로 변환
@@ -123,7 +129,7 @@ def salvage_part(part_path: Path):
         import repair_zip
     except ImportError:
         print(f"  [경고] repair_zip.py 를 찾을 수 없어 {part_path.name} 의 목차를 "
-              "되살릴 수 없습니다. backup_images.py 와 같은 폴더에 두세요.", file=sys.stderr)
+              "되살릴 수 없습니다. backup.py와 같은 폴더에 두세요.", file=sys.stderr)
         return None
 
     try:
@@ -496,7 +502,7 @@ def _run_backup(args, out: Path, log_dir: Path, run_tag: str, ts: str,
                     abandoned_part.replace(broken)
                     print(f"[복구] !! 중단된 실행의 아카이브를 되살리지 못했습니다 — "
                           f"{broken.name} 으로 보존합니다. 수동 복구: "
-                          f"python scripts/backup/repair_zip.py {broken}", file=sys.stderr)
+                          f"python shadow_app/images/repair_zip.py {broken}", file=sys.stderr)
                 elif n == 0:
                     abandoned_part.unlink()          # 아무것도 안 받고 죽은 빈 껍데기
                 else:

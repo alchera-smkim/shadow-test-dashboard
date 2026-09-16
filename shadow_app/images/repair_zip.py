@@ -3,7 +3,7 @@
 """
 중앙 디렉터리(목차)가 없어 열리지 않는 zip 복구 도구.
 
-backup_images.py 가 zip 을 쓰는 도중 프로세스가 죽으면(작업 스케줄러 종료, 재부팅,
+backup.py가 zip을 쓰는 도중 프로세스가 죽으면(작업 스케줄러 종료, 재부팅,
 Ctrl+C, 예외) 파일 본문은 전부 디스크에 남지만 목차와 EOCD 가 기록되지 않아
 "손상된 파일 / File is not a zip file" 로 열리지 않는다.
 
@@ -20,10 +20,10 @@ Ctrl+C, 예외) 파일 본문은 전부 디스크에 남지만 목차와 EOCD �
 잘린 마지막 멤버와 CRC 가 안 맞는 멤버는 제외하고 보고한다.
 
 사용 예:
-    python scripts/backup/repair_zip.py 2026-08-27.zip                    # -> 2026-08-27.repaired.zip
-    python scripts/backup/repair_zip.py 2026-08-27.zip --out fixed.zip
-    python scripts/backup/repair_zip.py 2026-08-27.zip --list             # 복구 안 하고 내용만 확인
-    python scripts/backup/repair_zip.py 2026-08-27.zip --in-place         # 원본을 복구본으로 교체(.bak 남김)
+    python shadow_app/images/repair_zip.py 2026-08-27.zip                    # -> 2026-08-27.repaired.zip
+    python shadow_app/images/repair_zip.py 2026-08-27.zip --out fixed.zip
+    python shadow_app/images/repair_zip.py 2026-08-27.zip --list             # 복구 안 하고 내용만 확인
+    python shadow_app/images/repair_zip.py 2026-08-27.zip --in-place         # 원본을 복구본으로 교체(.bak 남김)
 """
 
 import argparse

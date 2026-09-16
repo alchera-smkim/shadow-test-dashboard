@@ -59,3 +59,9 @@ venv.bak/
 
 # Downloaded S3 images
 download/
+data/
+
+# Bastion private keys and host records mounted at runtime
+ssh/
+
+.claude

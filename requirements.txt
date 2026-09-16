@@ -1,7 +1,7 @@
 # 최신 boto3 는 Python 3.8+ 필요
 boto3
 
-# decrypt.py 전용
+# 이미지 복호화 전용
 pycryptodome 
 
 # 4.0 미만 중 최신 버전 설치
@@ -9,3 +9,6 @@ APScheduler<4
 
 # 백업 / 복호화 공통 .env 로더
 python-dotenv
+
+# 운영 MySQL 읽기 전용 동기화
+PyMySQL>=1.1,<2
