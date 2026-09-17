@@ -61,6 +61,25 @@ class LocalStore:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ssa_backfills (
+                    id TEXT PRIMARY KEY,
+                    quram TEXT NOT NULL,
+                    shadow TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ssa_backfill_attempts (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    row_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    http_status INTEGER,
+                    detail_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ssa_attempt_row
+                    ON ssa_backfill_attempts(row_id, sequence);
                 CREATE TABLE IF NOT EXISTS job_runs (
                     job_name TEXT PRIMARY KEY,
                     started_at TEXT,
@@ -112,6 +131,30 @@ class LocalStore:
             f"{column}=excluded.{column}" for column in RESULT_COLUMNS if column != "id"
         ) + ",synced_at=excluded.synced_at"
         with self.connect() as db:
+            # Serialize source refreshes with local backfill writes.
+            db.execute("BEGIN IMMEDIATE")
+            for item in values:
+                override = db.execute(
+                    "SELECT quram,shadow FROM ssa_backfills WHERE id=?", (item[0],)
+                ).fetchone()
+                if override is None:
+                    continue
+                for column, pair in zip(("ekyc_result", "shadow_result"), override):
+                    decoded_pair = json.loads(pair)
+                    if decoded_pair is None:
+                        continue
+                    index = RESULT_COLUMNS.index(column)
+                    result = json.loads(item[index]) if item[index] else {}
+                    if not isinstance(result, dict):
+                        raise ValueError(f"{column} must be a JSON object")
+                    data = result.get("data")
+                    if not isinstance(data, dict):
+                        data = {}
+                        result["data"] = data
+                    for alias in ("id_Real", "idReal", "idConfidence"):
+                        data.pop(alias, None)
+                    data["id_real"], data["id_confidence"] = decoded_pair
+                    item[index] = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             db.executemany(
                 f"INSERT INTO shadow_results ({','.join(RESULT_COLUMNS)},synced_at) "
                 f"VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {updates}",
@@ -126,7 +169,20 @@ class LocalStore:
                 f"SELECT {','.join(RESULT_COLUMNS)},local_image_path "
                 f"FROM shadow_results{where} ORDER BY created_at,id"
             ).fetchall()
-        return [dict(row) for row in rows]
+            attempts = db.execute(
+                "SELECT a.row_id,a.provider,a.detail_json FROM ssa_backfill_attempts a "
+                "JOIN (SELECT row_id,provider,MAX(sequence) AS seq FROM ssa_backfill_attempts "
+                "GROUP BY row_id,provider) latest ON a.sequence=latest.seq"
+            ).fetchall()
+        latest = {}
+        for attempt in attempts:
+            try:
+                event = json.loads(attempt["detail_json"])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(event, dict):
+                latest.setdefault(attempt["row_id"], {})[attempt["provider"]] = event
+        return [{**dict(row), "ssa_backfill": latest.get(row["id"], {})} for row in rows]
 
     def replace_image_paths(self, paths_by_id: Mapping[str, str]) -> int:
         """Replace the complete local-image association snapshot atomically."""
