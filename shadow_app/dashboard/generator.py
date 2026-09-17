@@ -310,6 +310,7 @@ TEMPLATE = r'''<!doctype html>
     .detail-meta .request-error,.request-error{margin-top:12px;padding:12px 0 0;border:0;border-top:1px solid var(--line);border-radius:0;background:transparent;font-size:.8rem;overflow-wrap:anywhere}.request-error small{color:var(--muted)}.request-error p{margin:6px 0 0}
     .case-search{display:flex;align-items:center;gap:8px;width:400px;flex-basis:400px}.case-search>label{flex:none;font-weight:600;white-space:nowrap}.case-search-field{flex:1;min-width:0}.case-search input{background:#091827;border-color:#66829e;cursor:text;box-shadow:inset 0 1px 2px rgba(0,0,0,.12)}.case-search input:hover{border-color:var(--cyan)}.case-search input:focus{border-color:var(--cyan);outline:2px solid var(--cyan);outline-offset:1px}html[data-theme="light"] .case-search input{background:#fff;border-color:#91a8bd}html[data-theme="light"] .case-search input:hover,html[data-theme="light"] .case-search input:focus{border-color:var(--cyan)}@media(max-width:620px){.case-search{flex-basis:100%;width:100%}}
     .ssa-confidence{display:flex;align-items:baseline;flex-wrap:wrap;column-gap:6px;row-gap:3px;min-width:0}.ssa-confidence small{white-space:nowrap}.ssa-confidence strong{font-size:.85rem;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.ssa-verdict{align-items:center}
+    .ssa-verdict .status.good{background:rgba(98,211,148,.11)}.ssa-verdict .status.bad{background:rgba(255,114,123,.11)}
   </style>
 </head>
 <body><main class="wrap">
