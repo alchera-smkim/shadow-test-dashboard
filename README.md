@@ -17,7 +17,7 @@ S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
 
 | 작업 | 기본 실행 시점 | 저장 위치 | 실패 시 동작 |
 |---|---|---|---|
-| S3 이미지 백업 + 운영 DB 동기화 | 매일 03:00 KST | `/data/shadow.db`, 서버 `./data/images` | 기존 데이터로 계속 서비스하고 다음 실행 때 재시도 |
+| 이미지 백업 + 운영 DB 동기화 + 임시 SSA 백필 | 매일 03:00 KST | `/data/shadow.db`, 서버 `./data/images` | 기존 데이터로 계속 서비스하고 다음 실행 때 재시도 |
 | 대시보드 | 컨테이너 실행 중 상시 | 메모리에서 HTML 생성 | 최근 정상 데이터 표시 |
 
 매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 동기화할 때 `customers` 테이블을 조인하며 `ocr_ssa_shadow_configs`도 읽어 고객사별 현재 ON/OFF 설정을 표시한다. 설정 행이 없는 고객사는 OFF로 표시된다.
@@ -116,6 +116,8 @@ docker compose restart shadow-dashboard
 | `SOURCE_CONFIG_TABLE` | `ocr_ssa_shadow_configs` | 고객사별 Shadow ON/OFF 설정 테이블 |
 | `S3_BACKUP_SCHEDULE` | `03:00` | 매일 이미지 백업·DB 동기화 통합 작업 시각 |
 | `S3_BACKUP_AT_START` | `false` | 시작 직후 통합 작업도 실행할지 여부 |
+| `SSA_BACKFILL_ENABLED` | `false` | 통합 작업 뒤 임시 SSA 백필 실행 여부 |
+| `SSA_BACKFILL_UNTIL` | 없음 | SSA 백필 마지막 실행일(포함, `YYYY-MM-DD`, 컨테이너 `TZ` 기준) |
 | `CUSTOMER_IDS` | 빈 값 | S3 백업 고객사 제한, 쉼표 구분 |
 | `DASHBOARD_PORT` | `8765` | 테스트 서버 공개 포트 |
 
@@ -184,11 +186,16 @@ docker compose exec shadow-dashboard \
   python -m shadow_app.backfill_ssa --customer-id 123 --since "2026-09-01 00:00:00" --apply
 ```
 
-이미 채운 행도 다시 처리하려면 `--force`, 현재 Shadow ON 고객사까지 포함하려면 `--all-configs`를 사용한다. 완료 행은 재실행 시 건너뛰고 실패 행은 다시 대상이 된다. 보정 값은 SQLite의 `ssa_backfills`에도 저장하며 이후 운영 DB 동기화에서 같은 행을 다시 읽어도 SSA 보정 값은 유지하고 최신 OCR 필드는 반영한다. 배포 후 새로 수집되는 행은 기존 동기화를 통해 가져온다. 작업 후 대시보드가 로컬 결과를 다시 읽도록 재시작한다.
+이미 채운 행도 다시 처리하려면 `--force`, 현재 Shadow ON 고객사까지 포함하려면 `--all-configs`를 사용한다. 완료 행은 재실행 시 건너뛰고 실패 행은 다시 대상이 된다. 보정 값은 SQLite의 `ssa_backfills`에도 저장하며 이후 운영 DB 동기화에서 같은 행을 다시 읽어도 SSA 보정 값은 유지하고 최신 OCR 필드는 반영한다.
 
-```bash
-docker compose restart shadow-dashboard
+며칠 동안 자동 처리하려면 `.env`에 다음처럼 설정한다. 종료일은 포함되며, 이후에는 백필만 건너뛰고 기존 이미지 백업·DB 동기화는 계속된다.
+
+```dotenv
+SSA_BACKFILL_ENABLED=true
+SSA_BACKFILL_UNTIL=2026-09-21
 ```
+
+매일 기존 `S3_BACKUP_SCHEDULE` 시각에 이미지 백업과 운영 DB 동기화를 마친 뒤 이미지 경로를 연결하고, `--all-configs --apply` 백필을 실행한다. 성공한 provider는 재요청하지 않고 실패한 provider만 다음 날 다시 시도한다. 실행 후 SQLite 결과를 다시 읽어 대시보드를 갱신하므로 컨테이너 재시작은 필요 없다. `S3_BACKUP_ENABLED=false`이면 이 통합 스케줄 자체가 등록되지 않는다.
 
 ### SSA 실패 원인과 provider별 결과 확인
 
@@ -213,4 +220,4 @@ docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-
 
 `--report-id`는 외부 요청이나 DB 변경 없이 모든 실행의 해당 행 이력을 출력한다. 이전 버전이 기록하지 않은 HTTP 응답은 복구할 수 없으며, 업데이트 후 재요청한 시점부터 남는다. 일반 실행에서 한쪽이라도 실패하면 `incomplete quram=failed shadow=succeeded`처럼 출력하고 종료 코드 1을 반환한다. HTTP 400·401·403 등은 같은 실행 안에서 재시도하지 않는다. 네트워크 오류·408·429·5xx만 설정된 횟수만큼 재시도한다. HTTP 2xx라도 `success=false`이거나 SSA 두 값이 없으면 성공으로 저장하지 않는다.
 
-기본 User-Agent는 `shadow-ssa-backfill/1.0`이며 `*_HEADERS_JSON`으로 재정의할 수 있다. 새 코드는 서버에 전달한 뒤 `docker compose up -d --build --force-recreate shadow-dashboard`로 반영해야 한다. 배포 자체가 백필을 자동 실행하지는 않는다.
+기본 User-Agent는 `shadow-ssa-backfill/1.0`이며 `*_HEADERS_JSON`으로 재정의할 수 있다. 새 코드는 서버에 전달한 뒤 `docker compose up -d --build --force-recreate shadow-dashboard`로 반영해야 한다. 자동 백필은 `SSA_BACKFILL_ENABLED=true`이고 종료일이 유효할 때만 실행된다.

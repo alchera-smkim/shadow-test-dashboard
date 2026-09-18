@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -149,12 +150,60 @@ class IntegratedApp:
             return False
 
     def refresh_images_and_results(self) -> None:
-        """Back up images, sync matching result data, then publish linked rows."""
+        """Refresh source data, run temporary SSA backfill, then publish results."""
         with self._refresh_lock:
             self.backup_images(reconcile=False)
             if env_bool("SYNC_ENABLED", True):
                 self.sync_database(reconcile=False)
+            # New source rows need their downloaded image linked before backfill
+            # can select them by local_image_path.
             self.reconcile_images_and_reload()
+            if self.run_ssa_backfill():
+                self.reconcile_images_and_reload()
+
+    def run_ssa_backfill(self) -> bool:
+        """Run the temporary daily SSA backfill while its configured window is active."""
+        try:
+            active = ssa_backfill_is_active()
+        except ValueError as exc:
+            LOG.error("SSA 백필 설정 오류: %s", exc)
+            return False
+        if not active:
+            return False
+        name = "ssa_backfill"
+        self.store.start_job(name)
+        command = [
+            sys.executable, "-m", "shadow_app.backfill_ssa", "--all-configs", "--apply",
+        ]
+        try:
+            result = subprocess.run(command, cwd=ROOT, check=False)
+            # Exit 1 means the batch completed but one or more providers rejected
+            # an image. Those rows remain eligible for the next daily retry.
+            if result.returncode not in (0, 1):
+                raise RuntimeError(f"backfill_ssa exit code {result.returncode}")
+            status = "success" if result.returncode == 0 else "partial"
+            message = "SSA backfill completed" if result.returncode == 0 else "SSA backfill completed with incomplete rows"
+            self.store.finish_job(name, status, message)
+            LOG.info(message)
+            return True
+        except Exception as exc:
+            self.store.finish_job(name, "failed", f"{type(exc).__name__}: {exc}")
+            LOG.exception("SSA 백필 실행 실패; 기존 결과를 계속 제공합니다.")
+            return False
+
+
+def ssa_backfill_is_active(today: date | None = None) -> bool:
+    """Return whether the opt-in temporary backfill window includes today."""
+    if not env_bool("SSA_BACKFILL_ENABLED", False):
+        return False
+    value = os.environ.get("SSA_BACKFILL_UNTIL", "").strip()
+    if not value:
+        raise ValueError("SSA_BACKFILL_UNTIL은 YYYY-MM-DD 형식의 종료일이 필요합니다.")
+    try:
+        until = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("SSA_BACKFILL_UNTIL은 YYYY-MM-DD 형식이어야 합니다.") from exc
+    return (today or date.today()) <= until
 
 
 def parse_daily_time(value: str) -> tuple[int, int]:

@@ -12,7 +12,7 @@ from shadow_app.dashboard.generator import records_from_rows, render, shadow_ima
 from shadow_app.dashboard.server import BackupImageStore
 from shadow_app.database.source_sync import SourceSettings, SshTunnel, require_identifier, sync_once
 from shadow_app.database.store import LocalStore
-from shadow_app.main import IntegratedApp
+from shadow_app.main import IntegratedApp, ssa_backfill_is_active
 
 
 class IntegratedDashboardTest(unittest.TestCase):
@@ -40,12 +40,13 @@ class IntegratedDashboardTest(unittest.TestCase):
         app.backup_images = lambda *, reconcile=True: events.append(("backup", reconcile))
         app.sync_database = lambda *, reconcile=True: events.append(("sync", reconcile))
         app.reconcile_images_and_reload = lambda: events.append(("reconcile",))
+        app.run_ssa_backfill = lambda: events.append(("backfill",)) or True
 
         with patch.dict(os.environ, {"SYNC_ENABLED": "true"}):
             app.refresh_images_and_results()
 
         self.assertEqual(
-            [("backup", False), ("sync", False), ("reconcile",)],
+            [("backup", False), ("sync", False), ("reconcile",), ("backfill",), ("reconcile",)],
             events,
         )
 
@@ -56,11 +57,44 @@ class IntegratedDashboardTest(unittest.TestCase):
         app.backup_images = lambda *, reconcile=True: events.append(("backup", reconcile))
         app.sync_database = lambda *, reconcile=True: events.append(("sync", reconcile))
         app.reconcile_images_and_reload = lambda: events.append(("reconcile",))
+        app.run_ssa_backfill = lambda: False
 
         with patch.dict(os.environ, {"SYNC_ENABLED": "false"}):
             app.refresh_images_and_results()
 
         self.assertEqual([("backup", False), ("reconcile",)], events)
+
+    def test_temporary_ssa_backfill_window_is_inclusive(self):
+        with patch.dict(os.environ, {
+            "SSA_BACKFILL_ENABLED": "true", "SSA_BACKFILL_UNTIL": "2026-09-21",
+        }, clear=False):
+            self.assertTrue(ssa_backfill_is_active(datetime(2026, 9, 21).date()))
+            self.assertFalse(ssa_backfill_is_active(datetime(2026, 9, 22).date()))
+
+    def test_enabled_ssa_backfill_requires_end_date(self):
+        with patch.dict(os.environ, {
+            "SSA_BACKFILL_ENABLED": "true", "SSA_BACKFILL_UNTIL": "",
+        }, clear=False):
+            with self.assertRaisesRegex(ValueError, "종료일"):
+                ssa_backfill_is_active(datetime(2026, 9, 18).date())
+
+    def test_daily_ssa_backfill_treats_incomplete_rows_as_completed_batch(self):
+        app = object.__new__(IntegratedApp)
+        events = []
+        app.store = types.SimpleNamespace(
+            start_job=lambda name: events.append(("start", name)),
+            finish_job=lambda name, status, message: events.append(("finish", name, status, message)),
+        )
+        with patch("shadow_app.main.ssa_backfill_is_active", return_value=True), patch(
+            "shadow_app.main.subprocess.run", return_value=types.SimpleNamespace(returncode=1)
+        ) as run:
+            self.assertTrue(app.run_ssa_backfill())
+
+        self.assertEqual(
+            ["python", "-m", "shadow_app.backfill_ssa", "--all-configs", "--apply"],
+            ["python" if value == os.sys.executable else value for value in run.call_args.args[0]],
+        )
+        self.assertEqual("partial", events[-1][2])
 
     def test_sqlite_upsert_and_dashboard_render(self):
         with tempfile.TemporaryDirectory() as directory:
