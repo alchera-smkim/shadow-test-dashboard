@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from shadow_app.responses import set_ssa_fields
+
 
 RESULT_COLUMNS = (
     "id", "transaction_id", "s3_image_url", "ekyc_result", "attempt_id",
@@ -147,13 +149,7 @@ class LocalStore:
                     result = json.loads(item[index]) if item[index] else {}
                     if not isinstance(result, dict):
                         raise ValueError(f"{column} must be a JSON object")
-                    data = result.get("data")
-                    if not isinstance(data, dict):
-                        data = {}
-                        result["data"] = data
-                    for alias in ("id_Real", "idReal", "idConfidence"):
-                        data.pop(alias, None)
-                    data["id_real"], data["id_confidence"] = decoded_pair
+                    set_ssa_fields(result, *decoded_pair)
                     item[index] = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             db.executemany(
                 f"INSERT INTO shadow_results ({','.join(RESULT_COLUMNS)},synced_at) "

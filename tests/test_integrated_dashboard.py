@@ -173,7 +173,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertNotIn('class="system-strip"', html)
             self.assertIn("Shadow Test ON/OFF 설정", html)
             self.assertIn("요청 처리 결과 불일치", html)
-            self.assertIn("eKYC와 Shadow의 success 결과가 다른 요청", html)
+            self.assertIn("eKYC와 Shadow의 요청 성공 여부가 다른 요청", html)
             self.assertIn("전체 결과 ${Number(status.records||0).toLocaleString()}건", html)
             self.assertIn('class="button-icon"', html)
             self.assertIn('class="button-arrow"', html)

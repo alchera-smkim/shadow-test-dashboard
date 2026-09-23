@@ -7,8 +7,21 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from shadow_app.responses import (
+    SSA_CONFIDENCE_KEYS,
+    SSA_REAL_KEYS,
+    response_code,
+    response_data,
+    response_message,
+    response_state,
+)
 
 
 COLUMNS = (
@@ -103,12 +116,7 @@ def first_value(data: dict, *keys: str) -> object:
 
 
 def state(result: dict) -> str:
-    success = result.get("success")
-    if success is True:
-        return "success"
-    if success is False:
-        return "failure"
-    return "unknown"
+    return response_state(result)
 
 
 def backfill_summary(events) -> dict:
@@ -123,11 +131,15 @@ def backfill_summary(events) -> dict:
         response = event.get("response", {})
         nodes = response.get("nodes", []) if isinstance(response, dict) else []
         root = next((n for n in nodes if isinstance(n, dict) and n.get("path") == "$"), {})
+        metadata = next((n for n in nodes if isinstance(n, dict)
+                         and n.get("path") == "$.result" and "code" in n), None)
+        code = metadata.get("code") if metadata is not None else root.get("error_code")
+        message = metadata.get("message") if metadata is not None else root.get("message")
         result[provider] = {
             "status": event.get("status"), "http": event.get("http_status"),
             "at": event.get("at"), "errorType": event.get("error_type"),
-            "code": as_text(root.get("error_code"))[:100],
-            "message": as_text(root.get("message"))[:500],
+            "code": as_text(code)[:100],
+            "message": as_text(message)[:500],
             "transaction": as_text(root.get("transaction_id"))[:200],
         }
     return result
@@ -140,8 +152,8 @@ def records_from_rows(rows) -> list[dict]:
         row["customer_name"] = as_text(source.get("customer_name", ""))
         ekyc = parse_json(row["ekyc_result"])
         shadow = parse_json(row["shadow_result"])
-        ekyc_data = ekyc.get("data") if isinstance(ekyc.get("data"), dict) else {}
-        shadow_data = shadow.get("data") if isinstance(shadow.get("data"), dict) else {}
+        ekyc_data = response_data(ekyc)
+        shadow_data = response_data(shadow)
 
         comparisons = {}
         field_values = {}
@@ -206,20 +218,20 @@ def records_from_rows(rows) -> list[dict]:
             "day": day,
             "ekycState": state(ekyc),
             "shadowState": state(shadow),
-            "ekycError": ekyc.get("error_code"),
-            "shadowError": shadow.get("error_code"),
-            "ekycMessage": ekyc.get("message"),
-            "shadowMessage": shadow.get("message"),
+            "ekycError": response_code(ekyc),
+            "shadowError": response_code(shadow),
+            "ekycMessage": response_message(ekyc),
+            "shadowMessage": response_message(shadow),
             "ekycMs": as_int(row["ekyc_provider_elapsed_ms"]),
             "shadowMs": as_int(row["shadow_provider_elapsed_ms"]),
             "errorCount": error_count,
             "fields": comparisons,
             "values": field_values,
             "mismatches": mismatch_fields,
-            "ssaEkyc": first_value(ekyc_data, "id_real", "idReal"),
-            "ssaShadow": first_value(shadow_data, "id_real", "idReal"),
-            "ssaConfidenceEkyc": first_value(ekyc_data, "id_confidence", "idConfidence"),
-            "ssaConfidenceShadow": first_value(shadow_data, "id_confidence", "idConfidence"),
+            "ssaEkyc": first_value(ekyc_data, *SSA_REAL_KEYS),
+            "ssaShadow": first_value(shadow_data, *SSA_REAL_KEYS),
+            "ssaConfidenceEkyc": first_value(ekyc_data, *SSA_CONFIDENCE_KEYS),
+            "ssaConfidenceShadow": first_value(shadow_data, *SSA_CONFIDENCE_KEYS),
             "ssaBackfill": backfill_summary(source.get("ssa_backfill")),
         })
     return records
@@ -321,7 +333,7 @@ TEMPLATE = r'''<!doctype html>
   <section class="kpis">
     <article class="card"><div class="label">eKYC · Shadow 모두 성공</div><div class="value cyan" id="bothSuccess">—</div><div class="sub">동일 OCR 요청에서 모두 success</div></article>
     <article class="card"><div class="label">전체 필드 일치</div><div class="value" id="allMatch">—</div><div class="sub">8개 OCR 필드 비교 가능 건 기준</div></article>
-    <article class="card"><div class="label">요청 처리 결과 불일치</div><div class="value amber" id="outcomeDiff">—</div><div class="sub">eKYC와 Shadow의 success 결과가 다른 요청</div></article>
+    <article class="card"><div class="label">요청 처리 결과 불일치</div><div class="value amber" id="outcomeDiff">—</div><div class="sub">eKYC와 Shadow의 요청 성공 여부가 다른 요청</div></article>
     <article class="card"><div class="label">Shadow 응답시간 (p95)</div><div class="value" id="shadowP95">—</div><div class="sub" id="latencyDelta">eKYC Provider p95와 비교</div></article>
   </section>
   <section class="grid">

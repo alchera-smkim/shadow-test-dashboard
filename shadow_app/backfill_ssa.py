@@ -32,12 +32,18 @@ from dotenv import load_dotenv
 
 from shadow_app.database.store import LocalStore
 from shadow_app.images.decrypt import decrypt_image
+from shadow_app.responses import (
+    RESPONSE_WRAPPERS,
+    SSA_CONFIDENCE_KEYS,
+    SSA_REAL_KEYS,
+    response_data,
+    response_state,
+    set_ssa_fields,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG = logging.getLogger("shadow_app.backfill_ssa")
-SSA_REAL_KEYS = ("id_Real", "id_real", "idReal")
-SSA_CONFIDENCE_KEYS = ("id_confidence", "idConfidence")
 
 
 def response_summary(payload: Any) -> dict:
@@ -51,7 +57,8 @@ def response_summary(payload: Any) -> dict:
         if not isinstance(value, dict):
             continue
         node = {"path": path, "keys": [str(k)[:80] for k in list(value)[:80]]}
-        for key in ("success", "error_code", "errorCode", "message", "extra_code",
+        node["state"] = response_state(value)
+        for key in ("success", "code", "error_code", "errorCode", "message", "extra_code",
                     "extraCode", "extra_message", "extraMessage", "transaction_id",
                     "transactionId", *SSA_REAL_KEYS, *SSA_CONFIDENCE_KEYS):
             item = value.get(key)
@@ -59,7 +66,7 @@ def response_summary(payload: Any) -> dict:
                 if key in value:
                     node[key] = item[:500] if isinstance(item, str) else item
         summary["nodes"].append(node)
-        for key in ("data", "result", "response"):
+        for key in RESPONSE_WRAPPERS:
             if isinstance(value.get(key), dict):
                 queue.append((f"{path}.{key}", value[key]))
     return summary
@@ -119,7 +126,7 @@ def extract_ssa_fields(response: Any) -> tuple[Any, Any]:
         confidence = first_present(candidate, SSA_CONFIDENCE_KEYS)
         if real is not None and confidence is not None:
             return real, confidence
-        for key in ("data", "result", "response"):
+        for key in RESPONSE_WRAPPERS:
             nested = candidate.get(key)
             if isinstance(nested, dict):
                 queue.append(nested)
@@ -142,14 +149,7 @@ def parse_result(value: Any) -> dict[str, Any]:
 def merge_ssa_fields(original: Any, real: Any, confidence: Any) -> str:
     """Preserve the OCR response and replace only normalized SSA values."""
     result = parse_result(original)
-    data = result.get("data")
-    if not isinstance(data, dict):
-        data = {}
-        result["data"] = data
-    for key in (*SSA_REAL_KEYS, *SSA_CONFIDENCE_KEYS):
-        data.pop(key, None)
-    data["id_real"] = real
-    data["id_confidence"] = confidence
+    set_ssa_fields(result, real, confidence)
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -158,7 +158,7 @@ def has_ssa_fields(value: Any) -> bool:
         result = parse_result(value)
     except (TypeError, ValueError, json.JSONDecodeError):
         return False
-    data = result.get("data")
+    data = response_data(result)
     return (
         isinstance(data, dict)
         and first_present(data, SSA_REAL_KEYS) is not None
@@ -427,7 +427,8 @@ class ProviderSettings:
                 event["response"] = summary
                 if summary["json_type"] == "invalid":
                     event["error_type"] = "invalid_json"
-                elif any(n.get("success") is False for n in summary["nodes"]):
+                elif any(n.get("success") is False or n.get("state") == "failure"
+                         for n in summary["nodes"]):
                     event["error_type"] = "provider_rejected"
                 else:
                     try:

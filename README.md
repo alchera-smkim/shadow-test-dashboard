@@ -166,11 +166,13 @@ python3 shadow_app/images/backup.py --dry-run --limit 3
 
 ## 과거 이미지 SSA 결과 1회성 보정
 
-`shadow_app.backfill_ssa`는 로컬 `shadow.db`에 이미지가 연결된 과거 행을 읽고, 이미지를 메모리에서 복호화한 뒤 Quram SSA와 Shadow SSA를 차례로 호출한다. Quram 응답은 `ekyc_result`, Shadow 응답은 `shadow_result`에 대응한다. 기존 OCR 응답 JSON은 유지하고 `data.id_real`, `data.id_confidence`만 교체한다.
+`shadow_app.backfill_ssa`는 로컬 `shadow.db`에 이미지가 연결된 과거 행을 읽고, 이미지를 메모리에서 복호화한 뒤 Quram SSA와 Shadow SSA를 차례로 호출한다. Quram 응답은 `ekyc_result`, Shadow 응답은 `shadow_result`에 대응한다. 기존 OCR 응답 JSON 구조는 유지하고 `id_real`, `id_confidence`만 교체한다. 저장 위치는 기존 `success`/`data` 형식이면 `data`, 새 `result`/`content` 형식이면 `content`다.
+
+2026-09-23 09:57:52.035099 요청 시점부터 확인된 `result`/`content` 응답은 대시보드와 백필 모두 지원한다. 날짜로 분기하지 않고 각 응답 구조를 읽으므로 이전 형식과 새 형식이 섞여 있어도 처리한다. 새 형식은 `result.code="G0001"`을 성공으로, 다른 비어 있지 않은 문자열 코드를 실패로 판정하고 `result.message`를 표시한다. `content.auto_confirm`은 SSA 판정으로 사용하지 않으며 SSA 두 값이 없으면 백필 대상에 남는다.
 
 기본 대상은 현재 `ocr_ssa_shadow_configs`가 OFF이거나 설정 행이 없는 고객사이며, 양쪽 결과에 SSA 값이 이미 있는 행은 제외된다. `--customer-id`를 명시하면 현재 ON/OFF와 관계없이 지정 고객사를 대상으로 한다. 실제 `ais-kyc` 계약과 동일하게 두 API 모두 `/ocr/passport-overseas`에 `image`, `ssa_mode=true` multipart 필드를 보낸다. Quram/USEB 요청은 `QURAM_SSA_AUTH_URL`에서 Basic credential로 JWT를 발급·캐시하여 Bearer 인증하고, 고객사별 credential이 다르면 `QURAM_SSA_BASIC_AUTH_BY_CUSTOMER_JSON`에 `{"123":"base64-credential"}` 형태로 지정한다. Shadow 요청은 별도 인증 헤더를 사용하지 않는다.
 
-API 주소와 계약은 `.env`의 `QURAM_SSA_*`, `SHADOW_SSA_*`로 재정의할 수 있다. 헤더와 추가 form 필드는 JSON 객체로 적으며 form 값에는 `{transaction_id}`, `{attempt_id}`, `{customer_id}` 같은 행 필드를 사용할 수 있다. 응답의 SSA 값은 최상위, `data`, `result`, `result.data`의 `id_Real`/`id_real`/`idReal` 및 `id_confidence`/`idConfidence` 표기를 지원한다.
+API 주소와 계약은 `.env`의 `QURAM_SSA_*`, `SHADOW_SSA_*`로 재정의할 수 있다. 헤더와 추가 form 필드는 JSON 객체로 적으며 form 값에는 `{transaction_id}`, `{attempt_id}`, `{customer_id}` 같은 행 필드를 사용할 수 있다. 응답의 SSA 값은 최상위와 `content`, `data`, `result`, `response`로 감싼 객체(중첩 포함)의 `id_Real`/`id_real`/`idReal` 및 `id_confidence`/`idConfidence` 표기를 지원한다. 완료 여부 검사와 재동기화 시 보정값 복원도 저장된 응답의 `data` 또는 `content`를 따른다.
 
 먼저 적은 범위로 API 응답만 확인한다. 이 실행은 두 외부 API를 실제 호출하지만 DB는 변경하지 않는다. 결과와 오류는 `/data/logs/ssa_backfill_*.jsonl`에 남는다.
 
@@ -201,7 +203,7 @@ SSA_BACKFILL_UNTIL=2026-09-21
 
 성공 응답의 `message`도 상세보기에서 표시한다. OCR 성공 메시지는 OCR 결과 카드에, 별도 SSA 시도 성공 메시지는 SSA 결과 카드에 표시한다. 통합 응답의 메시지는 OCR 카드에만 표시하며, 메시지가 비어 있으면 해당 영역을 생략한다.
 
-각 HTTP 시도마다 콘솔과 감사 JSONL에 provider 이름, 응답 수신 여부, HTTP 상태, 인증/추론 단계, 응답의 `success`, 오류 코드·메시지, provider transaction ID, JSON 키 구조, SSA 값, 소요 시간과 재시도 여부를 기록한다. OCR 데이터 값·이미지·토큰·인증 헤더·응답 원문은 저장하지 않는다. 오류 메시지는 최대 500자로 제한하며 공급자가 개인정보를 메시지에 포함할 수 있으므로 진단 로그도 내부에서 취급한다.
+각 HTTP 시도마다 콘솔과 감사 JSONL에 provider 이름, 응답 수신 여부, HTTP 상태, 인증/추론 단계, 응답의 `success` 또는 `result.code`에 따른 상태, 오류 코드·메시지, provider transaction ID, JSON 키 구조, SSA 값, 소요 시간과 재시도 여부를 기록한다. OCR 데이터 값·이미지·토큰·인증 헤더·응답 원문은 저장하지 않는다. 오류 메시지는 최대 500자로 제한하며 공급자가 개인정보를 메시지에 포함할 수 있으므로 진단 로그도 내부에서 취급한다.
 
 추론 요청 직전 실제 multipart 본문을 다시 파싱한 `request` 진단도 기록한다. 호스트·경로(쿼리와 URL 인증정보 제외), 전체 Content-Type·바이트 수, 종료 boundary 유무·파싱 결함, 각 파트의 이름·MIME·크기를 확인할 수 있다. 파일 파트는 생성된 파일명, 복호화 이미지와의 바이트 일치 여부(`matches_image`), 이미지 시그니처로 추론한 MIME을 남긴다. `ssa_mode`, `extract_face`, `mask_mode`, `secret_mode`의 불리언 형태 값만 실제 전송된 형태로 기록하고 다른 폼 값은 마스킹한다. `ssa_mode_present`와 `extract_face_present`로 누락을 구분한다. 이는 클라이언트가 만든 요청의 검증이며 서버에서의 파싱 성공을 보장하지 않는다. 불리언 옵션은 Java 클라이언트처럼 파트에 `Content-Type: application/json`을 지정하고 소문자 JSON 불리언으로 전송한다. `{"ssa_mode":true}`와 기존 `{"ssa_mode":"true"}` 모두 지원한다. 위 네 옵션의 문자열은 공백·대소문자를 정규화하며 true/false 이외의 값은 호출 전에 거절한다. 일반 문자열 파트는 `text/plain; charset=UTF-8`, 이미지 파트는 파일 MIME을 사용한다. Quram과 Shadow에 공통 적용된다.
 
@@ -218,6 +220,6 @@ docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --id 19 -
 docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-id 19
 ```
 
-`--report-id`는 외부 요청이나 DB 변경 없이 모든 실행의 해당 행 이력을 출력한다. 이전 버전이 기록하지 않은 HTTP 응답은 복구할 수 없으며, 업데이트 후 재요청한 시점부터 남는다. 일반 실행에서 한쪽이라도 실패하면 `incomplete quram=failed shadow=succeeded`처럼 출력하고 종료 코드 1을 반환한다. HTTP 400·401·403 등은 같은 실행 안에서 재시도하지 않는다. 네트워크 오류·408·429·5xx만 설정된 횟수만큼 재시도한다. HTTP 2xx라도 `success=false`이거나 SSA 두 값이 없으면 성공으로 저장하지 않는다.
+`--report-id`는 외부 요청이나 DB 변경 없이 모든 실행의 해당 행 이력을 출력한다. 이전 버전이 기록하지 않은 HTTP 응답은 복구할 수 없으며, 업데이트 후 재요청한 시점부터 남는다. 일반 실행에서 한쪽이라도 실패하면 `incomplete quram=failed shadow=succeeded`처럼 출력하고 종료 코드 1을 반환한다. HTTP 400·401·403 등은 같은 실행 안에서 재시도하지 않는다. 네트워크 오류·408·429·5xx만 설정된 횟수만큼 재시도한다. HTTP 2xx라도 `success=false`, 새 형식의 실패 코드 또는 SSA 두 값 누락이면 성공으로 저장하지 않는다.
 
 기본 User-Agent는 `shadow-ssa-backfill/1.0`이며 `*_HEADERS_JSON`으로 재정의할 수 있다. 새 코드는 서버에 전달한 뒤 `docker compose up -d --build --force-recreate shadow-dashboard`로 반영해야 한다. 자동 백필은 `SSA_BACKFILL_ENABLED=true`이고 종료일이 유효할 때만 실행된다.
