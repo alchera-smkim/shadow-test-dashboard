@@ -159,6 +159,29 @@ for(const removed of ['SSA 요청 실패','SSA 요청 성공','오류 상세','�
 }
 assert.ok(detail.includes('&lt;script&gt;'));
 assert.ok(!detail.includes('<script>bad'));
+const replacement=characterDiff('ABC','AXC');
+assert.equal(replacement.ekyc,'A<mark class="diff-token diff-ekyc">B</mark>C');
+assert.equal(replacement.shadow,'A<mark class="diff-token diff-shadow">X</mark>C');
+const insertion=characterDiff('ABCD','ABXCD');
+assert.equal(insertion.ekyc,'ABCD');
+assert.equal(insertion.shadow,'AB<mark class="diff-token diff-shadow">X</mark>CD');
+const missing=characterDiff('', '<script>');
+assert.ok(missing.ekyc.includes('값 없음'));
+assert.ok(missing.shadow.includes('&lt;script&gt;'));
+assert.ok(!missing.shadow.includes('<script>'));
+const unicode=characterDiff('홍길동','홍길순');
+assert.ok(unicode.ekyc.includes('diff-ekyc">동</mark>'));
+assert.ok(unicode.shadow.includes('diff-shadow">순</mark>'));
+const detailRow=JSON.parse(JSON.stringify(DATA[0]));
+detailRow.id='diff-detail';
+detailRow.mismatches=['user_name'];
+detailRow.fields.user_name={comparable:true,matched:false,mismatched:true};
+detailRow.values.user_name={ekyc:'ABC',shadow:'AXC'};
+DATA.push(detailRow);
+openDetail('diff-detail');
+assert.ok($('detailBody').innerHTML.includes('문자 차이 범례'));
+assert.ok($('detailBody').innerHTML.includes('diff-ekyc">B</mark>'));
+assert.ok($('detailBody').innerHTML.includes('diff-shadow">X</mark>'));
 """
         result = subprocess.run(
             [shutil.which("node"), "-"],

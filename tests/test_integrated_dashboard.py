@@ -196,6 +196,10 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertIn(".cases .status.bad{background:", html)
             self.assertIn(".detail-fields .status.good{background:", html)
             self.assertIn(".detail-fields .status.bad{background:", html)
+            self.assertIn("function characterDiff(leftValue,rightValue)", html)
+            self.assertIn('class="diff-legend"', html)
+            self.assertIn(".diff-ekyc{background:", html)
+            self.assertIn(".diff-shadow{background:", html)
 
     def test_ssa_result_and_confidence_are_extracted_for_detail(self):
         row = self.sample()
