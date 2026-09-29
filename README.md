@@ -164,6 +164,35 @@ python3 shadow_app/images/backup.py --out ./data/images
 python3 shadow_app/images/backup.py --dry-run --limit 3
 ```
 
+## Shadow 이름 누락 1회성 보정
+
+`shadow_app.backfill_shadow_names`는 **로컬 SQLite**의 `shadow_results.shadow_result`에서 OCR은 성공했지만 `user_name`과 `user_name_eng`가 모두 비어 있는 행만 보정한다. 기존 `success`/`data`와 새 `result`/`content`, camelCase 이름 키도 지원한다. `null`, 누락, 빈 문자열, 공백 문자열은 이름 없음으로 처리한다. 이미 영문 이름이 저장되어 있거나 OCR이 실패·미상인 행은 제외한다. 로컬 이미지 경로가 연결된 행만 대상으로 하며 고객사의 현재 Shadow ON/OFF 설정과 관계없이 처리한다.
+
+새 코드를 서버에 반영한 뒤 `docker compose up -d --build shadow-dashboard`로 앱을 갱신한다. 아래 기본 실행은 **대상 수와 ID만 출력**하며, API 호출·DB 변경·이미지 복호화를 하지 않는다.
+
+```bash
+docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_names
+```
+
+`--apply`를 붙이면 로컬 백업 이미지를 메모리에서 복호화해 **Shadow에만** 다시 요청하고 이름을 SQLite에 저장한다. `SHADOW_SSA_*`의 URL·헤더·인증·파일 필드·폼·시간 제한·재시도 설정을 그대로 재사용하며, `ssa_mode`도 `SHADOW_SSA_FORM_JSON` 설정을 따른다. 응답에 SSA 결과가 함께 있어도 이름만 저장한다. 응답은 성공 상태와 값이 있는 이름을 모두 확인해야 저장된다. MySQL·Quram에는 접속하지 않으며 별도 스케줄에도 등록하지 않는다.
+
+```bash
+# 원하는 경우 소량 먼저 적용
+docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_names --limit 10 --apply
+
+# 남은 이름 누락 행 전체 적용
+docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_names --apply
+
+# 실행 중인 대시보드가 SQLite의 보정 결과를 다시 읽도록 재시작
+docker compose restart shadow-dashboard
+```
+
+`--id 19`, `--customer-id 123`, `--since "2026-09-23 00:00:00"`, `--until "2026-09-24 00:00:00"`, `--limit 10`으로 범위를 좁힐 수 있다. 시작 시각은 포함하고 종료 시각은 제외한다. `--local-db /path/to/shadow.db`로 다른 SQLite 경로를 지정할 수 있다. 기본 경로는 `LOCAL_DB_PATH` 또는 데이터 디렉터리의 `shadow.db`다. 이미지 복호화 키는 기존 `DB_HEX_SECRET_KEY`/`STORAGE_GCM_V1_KEY`를 사용한다.
+
+저장은 기존 응답의 `data`/`content` 안에서 값이 있는 `user_name`·`user_name_eng`만 추가한다. eKYC 결과, 다른 OCR 필드, SSA, 응답시간, 오류 정보는 유지한다. 보정 이름은 `shadow_name_backfills`에도 같은 트랜잭션으로 저장한다. 이후 원본 동기화에서 같은 요청의 이름이 여전히 비어 있으면 보정값을 복원하고, 원본에 이름이 있으면 그 값을 사용한다. 처리 직전과 저장 직전에 이름과 요청 식별자를 다시 확인하므로 다른 작업이 채운 이름은 덮어쓰지 않는다.
+
+완료 행은 재실행 시 제외되고 실패 행만 다시 대상이 된다. 이미지 읽기·복호화 또는 Shadow 요청 실패는 다음 행으로 넘어가며, 실패가 한 건이라도 있으면 종료 코드 1을 반환한다. DB 저장 오류는 실행을 중단한다. 기본 행 간 대기 시간은 0.2초이며 `--delay`로 변경한다. 실행별 상태·HTTP 상태·오류 종류는 데이터 디렉터리의 `logs/shadow_name_backfill_*.jsonl`에 기록하고, `--audit-file`로 경로를 바꿀 수 있다. 이름·다른 OCR 값·응답 본문·인증 정보는 이 로그에 기록하지 않는다.
+
 ## 과거 이미지 SSA 결과 1회성 보정
 
 `shadow_app.backfill_ssa`는 로컬 `shadow.db`에 이미지가 연결된 과거 행을 읽고, 이미지를 메모리에서 복호화한 뒤 Quram SSA와 Shadow SSA를 차례로 호출한다. Quram 응답은 `ekyc_result`, Shadow 응답은 `shadow_result`에 대응한다. 기존 OCR 응답 JSON 구조는 유지하고 `id_real`, `id_confidence`만 교체한다. 저장 위치는 기존 `success`/`data` 형식이면 `data`, 새 `result`/`content` 형식이면 `content`다.
@@ -181,14 +210,14 @@ docker compose exec shadow-dashboard \
   python -m shadow_app.backfill_ssa --customer-id 123 --since "2026-09-01 00:00:00" --limit 10
 ```
 
-감사 로그를 확인한 뒤 `--apply`로 로컬 SQLite에 저장한다. 이 스크립트는 운영 DB에 접속하지 않으며 DB 계정 설정도 필요 없다. Quram이 실패해도 Shadow는 별도로 호출한다. 한쪽만 성공해도 해당 SSA 결과를 즉시 저장하며, 재실행 시 성공한 provider는 건너뛰고 실패한 쪽만 호출한다.
+감사 로그를 확인한 뒤 `--apply`로 로컬 SQLite에 저장한다. 이 스크립트는 운영 DB에 접속하지 않으며 DB 계정 설정도 필요 없다. Quram이 실패해도 Shadow는 별도로 호출한다. 한쪽만 성공해도 해당 SSA 결과를 즉시 저장하며, 재실행 시 SSA 값이 있거나 최신 별도 시도 이력이 실패한 provider는 건너뛰고, SSA 값이 없는 쪽만 호출한다. 별도 시도 이력이 없는 기존 `OCR_SSA` 요청의 실패도 제외한다.
 
 ```bash
 docker compose exec shadow-dashboard \
   python -m shadow_app.backfill_ssa --customer-id 123 --since "2026-09-01 00:00:00" --apply
 ```
 
-이미 채운 행도 다시 처리하려면 `--force`, 현재 Shadow ON 고객사까지 포함하려면 `--all-configs`를 사용한다. 완료 행은 재실행 시 건너뛰고 실패 행은 다시 대상이 된다. 보정 값은 SQLite의 `ssa_backfills`에도 저장하며 이후 운영 DB 동기화에서 같은 행을 다시 읽어도 SSA 보정 값은 유지하고 최신 OCR 필드는 반영한다.
+기존 결과나 실패 건을 명시적으로 다시 처리하려면 `--force`, 현재 Shadow ON 고객사까지 포함하려면 `--all-configs`를 사용한다. 완료·실패 provider는 기본 재실행 대상에서 제외한다. 보정 값은 SQLite의 `ssa_backfills`에도 저장하며 이후 운영 DB 동기화에서 같은 행을 다시 읽어도 SSA 보정 값은 유지하고 최신 OCR 필드는 반영한다.
 
 며칠 동안 자동 처리하려면 `.env`에 다음처럼 설정한다. 종료일은 포함되며, 이후에는 백필만 건너뛰고 기존 이미지 백업·DB 동기화는 계속된다.
 
@@ -197,7 +226,7 @@ SSA_BACKFILL_ENABLED=true
 SSA_BACKFILL_UNTIL=2026-09-21
 ```
 
-매일 기존 `S3_BACKUP_SCHEDULE` 시각에 이미지 백업과 운영 DB 동기화를 마친 뒤 이미지 경로를 연결하고, `--all-configs --apply` 백필을 실행한다. 성공한 provider는 재요청하지 않고 실패한 provider만 다음 날 다시 시도한다. 실행 후 SQLite 결과를 다시 읽어 대시보드를 갱신하므로 컨테이너 재시작은 필요 없다. `S3_BACKUP_ENABLED=false`이면 이 통합 스케줄 자체가 등록되지 않는다.
+매일 기존 `S3_BACKUP_SCHEDULE` 시각에 이미지 백업과 운영 DB 동기화를 마친 뒤 이미지 경로를 연결하고, `--all-configs --apply` 백필을 실행한다. 완료·실패 provider는 재요청하지 않고 SSA 결과가 없는 provider만 처리한다. 실행 후 SQLite 결과를 다시 읽어 대시보드를 갱신하므로 컨테이너 재시작은 필요 없다. `S3_BACKUP_ENABLED=false`이면 이 통합 스케줄 자체가 등록되지 않는다.
 
 ### SSA 실패 원인과 provider별 결과 확인
 
@@ -216,7 +245,7 @@ SSA 불리언 값이 없고 최신 별도 시도가 실패했거나 알려진 �
 실패한 한 행만 다시 처리하고, 저장된 진단을 조회하려면:
 
 ```bash
-docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --id 19 --apply
+docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --id 19 --force --apply
 docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-id 19
 ```
 

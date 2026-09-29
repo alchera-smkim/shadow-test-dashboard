@@ -387,10 +387,18 @@ class ProviderSettings:
         if self.token_provider is not None and not self.token_provider.auth_url.startswith(("http://", "https://")):
             raise ValueError(f"{self.name} auth URL is invalid")
 
+    missing_fields_error = "missing_ssa_fields"
+
+    def extract_fields(self, payload: Any) -> Any:
+        return extract_ssa_fields(payload)
+
+    def success_metadata(self, fields: Any) -> dict:
+        return {"ssa": {"id_real": fields[0], "id_confidence": fields[1]}}
+
     def request(
         self, image: bytes, filename: str, row: Mapping[str, Any],
         on_attempt: Callable[[dict], None] | None = None,
-    ) -> tuple[Any, Any]:
+    ) -> Any:
         for attempt in range(1, self.retries + 2):
             started = time.monotonic()
             event = {
@@ -432,12 +440,12 @@ class ProviderSettings:
                     event["error_type"] = "provider_rejected"
                 else:
                     try:
-                        pair = extract_ssa_fields(payload)
+                        pair = self.extract_fields(payload)
                     except ValueError:
-                        event["error_type"] = "missing_ssa_fields"
+                        event["error_type"] = self.missing_fields_error
                     else:
                         event["status"] = "succeeded"
-                        event["ssa"] = {"id_real": pair[0], "id_confidence": pair[1]}
+                        event.update(self.success_metadata(pair))
             except urllib.error.HTTPError as exc:
                 event.update(
                     response_received=True, http_status=exc.code, error_type="http_error"
@@ -469,6 +477,37 @@ class ProviderSettings:
         raise AssertionError("unreachable")
 
 
+
+
+def latest_attempt_statuses(connection, row_id=None) -> dict:
+    """Read persisted provider outcomes, including databases predating history."""
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssa_backfill_attempts'"
+    ).fetchone():
+        return {}
+    where = "WHERE row_id=?" if row_id is not None else ""
+    rows = connection.execute(
+        "SELECT row_id,provider,status FROM ssa_backfill_attempts "
+        f"{where} ORDER BY sequence", (str(row_id),) if row_id is not None else (),
+    )
+    return {(str(row[0]), row[1]): row[2] for row in rows}
+
+
+def provider_skip_reason(row: Mapping[str, Any], name: str, history: Mapping) -> str | None:
+    column = "ekyc_result" if name == "quram" else "shadow_result"
+    if has_ssa_fields(row[column]):
+        return "skipped_existing"
+    previous = history.get((str(row["id"]), name))
+    if previous == "failed":
+        return "skipped_failed"
+    # A failed combined OCR/SSA request is already an SSA failure.
+    if previous is None and row.get("requested_operations") == "OCR_SSA":
+        try:
+            if response_state(parse_result(row[column])) == "failure":
+                return "skipped_failed"
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def load_candidates(
@@ -508,11 +547,12 @@ def load_candidates(
     connection.row_factory = sqlite3.Row
     try:
         rows = [dict(row) for row in connection.execute(sql, parameters)]
+        history = latest_attempt_statuses(connection) if not force else {}
     finally:
         connection.close()
     candidates = rows if force else [
         row for row in rows
-        if not (has_ssa_fields(row["ekyc_result"]) and has_ssa_fields(row["shadow_result"]))
+        if any(provider_skip_reason(row, name, history) is None for name in ("quram", "shadow"))
     ]
     return candidates[:limit] if limit is not None else candidates
 
@@ -591,12 +631,16 @@ def process_providers(
     local_db: Path, audit, run_id: str, apply: bool, force: bool,
 ) -> dict[str, str]:
     statuses = {}
+    history = {}
+    if not force and local_db.is_file():
+        with sqlite3.connect(local_db.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+            history = latest_attempt_statuses(connection, row["id"])
     for name, provider in providers.items():
-        column = "ekyc_result" if name == "quram" else "shadow_result"
-        if not force and has_ssa_fields(row[column]):
-            statuses[name] = "skipped_existing"
+        reason = provider_skip_reason(row, name, history) if not force else None
+        if reason:
+            statuses[name] = reason
             audit_write(audit, run_id=run_id, id=row["id"], provider=name,
-                        status="skipped_existing")
+                        status=reason)
             continue
 
         def record(event):
@@ -661,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--since", default="")
     parser.add_argument("--until", default="")
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--force", action="store_true", help="also call rows already containing both SSA fields")
+    parser.add_argument("--force", action="store_true", help="explicitly reprocess existing results and previous failures")
     parser.add_argument(
         "--all-configs", action="store_true",
         help="include customers whose current Shadow configuration is enabled",

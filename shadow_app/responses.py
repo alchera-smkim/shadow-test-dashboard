@@ -9,6 +9,10 @@ SSA_REAL_KEYS = ("id_Real", "id_real", "idReal")
 SSA_CONFIDENCE_KEYS = ("id_confidence", "idConfidence")
 RESPONSE_WRAPPERS = ("content", "data", "result", "response")
 SUCCESS_CODE = "G0001"
+NAME_KEYS = {
+    "user_name": ("user_name", "userName"),
+    "user_name_eng": ("user_name_eng", "userNameEng"),
+}
 
 
 def response_data_key(response: dict) -> str:
@@ -49,6 +53,33 @@ def response_message(response: dict) -> Any:
     if isinstance(metadata, dict) and "code" in metadata:
         return metadata.get("message")
     return response.get("message")
+
+
+def response_names(response: dict) -> dict[str, str]:
+    """Return populated name strings using canonical keys, preserving their text."""
+    data = response_data(response)
+    names = {}
+    for canonical, aliases in NAME_KEYS.items():
+        for key in aliases:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                names[canonical] = value
+                break
+    return names
+
+
+def fill_missing_names(response: dict, names: dict[str, str]) -> bool:
+    """Fill a successful response only when both name alternatives are absent."""
+    if response_state(response) != "success" or response_names(response):
+        return False
+    populated = {key: value for key, value in names.items()
+                 if key in NAME_KEYS and isinstance(value, str) and value.strip()}
+    if not populated:
+        return False
+    data = dict(response_data(response))
+    data.update(populated)
+    response[response_data_key(response)] = data
+    return True
 
 
 def set_ssa_fields(response: dict, real: Any, confidence: Any) -> None:

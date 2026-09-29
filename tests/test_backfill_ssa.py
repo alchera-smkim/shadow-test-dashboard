@@ -125,7 +125,7 @@ class SsaBackfillTest(unittest.TestCase):
             self.assertNotIn("request", summary["quram"])
             self.assertEqual(row["ekyc_result"], refreshed["ekyc_result"])
             self.assertTrue(has_ssa_fields(refreshed["shadow_result"]))
-            # Resume calls only the failed provider; preserve prior Shadow value.
+            # Resume leaves both the failed provider and prior Shadow value alone.
             with patch("urllib.request.urlopen", return_value=self.response(
                 {"data": {"id_real": True, "id_confidence": 0.9}}
             )) as http:
@@ -133,11 +133,13 @@ class SsaBackfillTest(unittest.TestCase):
                     refreshed, b"image", {"quram": self.provider(), "shadow": self.provider()},
                     path, audit, "run2", True, False,
                 )
-            self.assertEqual(1, http.call_count)
+            self.assertEqual(0, http.call_count)
+            self.assertEqual("skipped_failed", resumed["quram"])
             self.assertEqual("skipped_existing", resumed["shadow"])
+            self.assertEqual([], load_candidates(path, (), "", "", None, False, True))
             store.upsert_results([row])
             final = store.list_results()[0]
-            self.assertTrue(has_ssa_fields(final["ekyc_result"]))
+            self.assertFalse(has_ssa_fields(final["ekyc_result"]))
             self.assertIs(False, json.loads(final["shadow_result"])["data"]["id_real"])
             with patch("sys.stdout", new_callable=io.StringIO) as output:
                 report_attempts(path, "19")
@@ -264,6 +266,44 @@ class SsaBackfillTest(unittest.TestCase):
             self.assertEqual(["disabled"], [row["id"] for row in rows])
             rows = load_candidates(database, (), "", "", None, False, True)
             self.assertEqual(["disabled", "enabled"], [row["id"] for row in rows])
+
+    def test_candidates_and_requests_skip_failures_per_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shadow.db"
+            store = LocalStore(path)
+            base = dict(transaction_id="tx", attempt_id="a", customer_id="1",
+                        created_at="2026-09-01", requested_operations="OCR_SSA",
+                        local_image_path="/image.enc", shadow_result="{}")
+            rows = [
+                dict(base, id="1", ekyc_result='{"success":false}',
+                     shadow_result='{"result":{"code":"E0001"},"content":{}}'),
+                dict(base, id="2", ekyc_result='{"result":{"code":"E0001"}}'),
+                dict(base, id="3", ekyc_result="{}"),
+            ]
+            store.upsert_results(rows)
+            store.replace_image_paths({r["id"]: "/image.enc" for r in rows})
+            selected = load_candidates(path, (), "", "", 1, False, True)
+            self.assertEqual(["2"], [r["id"] for r in selected])
+            with patch("urllib.request.urlopen", return_value=self.response(
+                {"success": True, "data": {"id_real": False, "id_confidence": 0}}
+            )) as http:
+                statuses = process_providers(
+                    selected[0], b"image", {"quram": self.provider(), "shadow": self.provider()},
+                    path, io.StringIO(), "run", True, False,
+                )
+            self.assertEqual(1, http.call_count)
+            self.assertEqual({"quram": "skipped_failed", "shadow": "succeeded"}, statuses)
+            self.assertEqual(["3"], [r["id"] for r in load_candidates(
+                path, (), "", "", None, False, True)])
+            self.assertEqual(3, len(load_candidates(path, (), "", "", None, True, True)))
+            with patch("urllib.request.urlopen", return_value=self.response(
+                {"data": {"id_real": True, "id_confidence": 1}}
+            )) as http:
+                process_providers(
+                    rows[0], b"image", {"quram": self.provider(), "shadow": self.provider()},
+                    path, io.StringIO(), "forced", True, True,
+                )
+            self.assertEqual(2, http.call_count)
 
     def test_form_templates_use_row_metadata(self):
         self.assertEqual(

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from shadow_app.responses import set_ssa_fields
+from shadow_app.responses import fill_missing_names, set_ssa_fields
 
 
 RESULT_COLUMNS = (
@@ -82,6 +82,13 @@ class LocalStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_ssa_attempt_row
                     ON ssa_backfill_attempts(row_id, sequence);
+                CREATE TABLE IF NOT EXISTS shadow_name_backfills (
+                    id TEXT PRIMARY KEY,
+                    transaction_id TEXT NOT NULL,
+                    attempt_id TEXT,
+                    names_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS job_runs (
                     job_name TEXT PRIMARY KEY,
                     started_at TEXT,
@@ -139,9 +146,7 @@ class LocalStore:
                 override = db.execute(
                     "SELECT quram,shadow FROM ssa_backfills WHERE id=?", (item[0],)
                 ).fetchone()
-                if override is None:
-                    continue
-                for column, pair in zip(("ekyc_result", "shadow_result"), override):
+                for column, pair in zip(("ekyc_result", "shadow_result"), override or ()):
                     decoded_pair = json.loads(pair)
                     if decoded_pair is None:
                         continue
@@ -151,6 +156,20 @@ class LocalStore:
                         raise ValueError(f"{column} must be a JSON object")
                     set_ssa_fields(result, *decoded_pair)
                     item[index] = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                names = db.execute(
+                    "SELECT names_json FROM shadow_name_backfills "
+                    "WHERE id=? AND transaction_id=? AND attempt_id IS ?",
+                    (item[0], item[RESULT_COLUMNS.index("transaction_id")],
+                     item[RESULT_COLUMNS.index("attempt_id")]),
+                ).fetchone()
+                if names is not None:
+                    index = RESULT_COLUMNS.index("shadow_result")
+                    try:
+                        result = json.loads(item[index])
+                    except (TypeError, ValueError):
+                        result = None
+                    if isinstance(result, dict) and fill_missing_names(result, json.loads(names[0])):
+                        item[index] = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             db.executemany(
                 f"INSERT INTO shadow_results ({','.join(RESULT_COLUMNS)},synced_at) "
                 f"VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {updates}",
