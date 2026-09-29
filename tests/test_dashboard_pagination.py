@@ -1,4 +1,5 @@
 """Exercise the generated dashboard JavaScript without a browser or API calls."""
+import json
 import re
 import shutil
 import subprocess
@@ -24,6 +25,11 @@ class DashboardPaginationTest(unittest.TestCase):
             }
             for i in range(1, 725)
         ]
+        rows[0]["ekyc_result"] = json.dumps({"success": True, "data": {"userName": "SAMPLE NAME", "idType": "3"}})
+        rows[0]["shadow_result"] = json.dumps({
+            "result": {"code": "G0001", "message": "Success"},
+            "content": {"user_name": "", "user_name_eng": "SAMPLE NAME", "id_type": "4"},
+        })
         html = render(records_from_rows(rows))
         self.assertNotIn('value="no_result"', html)
         self.assertIn('id="casePageSize"', html)
@@ -182,6 +188,16 @@ openDetail('diff-detail');
 assert.ok($('detailBody').innerHTML.includes('문자 차이 범례'));
 assert.ok($('detailBody').innerHTML.includes('diff-ekyc">B</mark>'));
 assert.ok($('detailBody').innerHTML.includes('diff-shadow">X</mark>'));
+openDetail('1');
+assert.equal(($('detailBody').innerHTML.match(/SAMPLE NAME/g)||[]).length,2);
+assert.ok(!$('detailBody').innerHTML.includes('문자 차이 범례'));
+assert.ok($('detailBody').innerHTML.includes('<td>ID type</td><td class="raw">3</td><td class="raw">4</td><td>—</td>'));
+assert.ok(!$('cases').innerHTML.includes('ID type'));
+assert.ok(!$('fields').innerHTML.includes('ID type'));
+openDetail('2');
+assert.ok($('detailBody').innerHTML.includes('<td>ID type</td><td class="raw">—</td><td class="raw">—</td><td>—</td>'));
+change('ocrFieldFilter','user_name');
+assert.ok(!ids().includes('1'));
 """
         result = subprocess.run(
             [shutil.which("node"), "-"],

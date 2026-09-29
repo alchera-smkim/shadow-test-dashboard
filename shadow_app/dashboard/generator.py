@@ -115,6 +115,15 @@ def first_value(data: dict, *keys: str) -> object:
     return None
 
 
+def first_ocr_value(data: dict, *keys: str) -> object:
+    """Select the first populated OCR value, skipping blank aliases."""
+    for key in keys:
+        value = data.get(key)
+        if has_ocr_value(value):
+            return value
+    return None
+
+
 def state(result: dict) -> str:
     return response_state(result)
 
@@ -164,6 +173,9 @@ def records_from_rows(rows) -> list[dict]:
             # always follows the explicit database column.
             left = first_value(ekyc_data, ekyc_key, shadow_key)
             right = first_value(shadow_data, shadow_key, ekyc_key)
+            if key == "user_name":
+                left = first_ocr_value(ekyc_data, ekyc_key, shadow_key, "userNameEng", "user_name_eng")
+                right = first_ocr_value(shadow_data, shadow_key, ekyc_key, "user_name_eng", "userNameEng")
             extracted_fields.append((key, left, right))
 
         ekyc_has_ocr_data = any(has_ocr_value(left) for _key, left, _right in extracted_fields)
@@ -228,6 +240,8 @@ def records_from_rows(rows) -> list[dict]:
             "fields": comparisons,
             "values": field_values,
             "mismatches": mismatch_fields,
+            "idTypeEkyc": first_ocr_value(ekyc_data, "idType", "id_type"),
+            "idTypeShadow": first_ocr_value(shadow_data, "id_type", "idType"),
             "ssaEkyc": first_value(ekyc_data, *SSA_REAL_KEYS),
             "ssaShadow": first_value(shadow_data, *SSA_REAL_KEYS),
             "ssaConfidenceEkyc": first_value(ekyc_data, *SSA_CONFIDENCE_KEYS),
@@ -420,7 +434,7 @@ async function refreshSystemStatus(){try{const response=await fetch('/api/status
 function openDetail(id){
  const r=DATA.find(x=>x.id===id);if(!r)return;
  const icon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h7l2 2h9v9.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5Z"/><path d="M3 7.5V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2.5"/></svg>',hasSsa=r.ssaEkyc!=null||r.ssaShadow!=null||r.ssaConfidenceEkyc!=null||r.ssaConfidenceShadow!=null;
-$('detailBody').innerHTML=`<div class="detail-image"><img src="/api/images/${encodeURIComponent(r.id)}" alt="OCR 요청 이미지"><div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div></div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>attempt_id (OCR 요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div><section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small>eKYC 결과</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small>Shadow 결과</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${FIELD_META.map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?characterDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:esc(v.ekyc)}</td><td class="raw">${diff?diff.shadow:esc(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}</tbody></table></div></section>${ssaBackfillDetail(r)}`;
+$('detailBody').innerHTML=`<div class="detail-image"><img src="/api/images/${encodeURIComponent(r.id)}" alt="OCR 요청 이미지"><div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div></div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>attempt_id (OCR 요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div><section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small>eKYC 결과</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small>Shadow 결과</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${FIELD_META.map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?characterDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:esc(v.ekyc)}</td><td class="raw">${diff?diff.shadow:esc(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}<tr><td>ID type</td><td class="raw">${esc(r.idTypeEkyc??'—')}</td><td class="raw">${esc(r.idTypeShadow??'—')}</td><td>—</td></tr></tbody></table></div></section>${ssaBackfillDetail(r)}`;
  $('detailDialog').showModal()
 }
 [['caseFirst',()=>1],['casePrev',()=>casePage-1],['caseNext',()=>casePage+1],['caseLast',()=>casePageCount]].forEach(([id,page])=>$(id).addEventListener('click',()=>{if(validateDateRange()){casePage=page();renderCases(filtered())}}));

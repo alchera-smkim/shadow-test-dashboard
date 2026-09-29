@@ -6,7 +6,7 @@ from .generator import COLUMNS
 
 def sample_rows():
     def ok(verdict=None):
-        data = {"userName": "SAMPLE USER", "passportNo": "SAMPLE000", "nationality": "KOR",
+        data = {"userName": "SAMPLE USER", "passportNo": "SAMPLE000", "nationality": "KOR", "idType": "3",
                 "gender": "M", "birthDate": "19900101", "expiryDate": "20300101",
                 "mrz1": "SYNTHETIC MRZ LINE ONE", "mrz2": "SYNTHETIC MRZ LINE TWO"}
         if verdict is not None:

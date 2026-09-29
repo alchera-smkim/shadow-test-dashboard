@@ -58,7 +58,7 @@ class ResponseFormatsTest(unittest.TestCase):
         return response
 
     def test_dashboard_accepts_mixed_envelopes_independently_of_timestamp(self):
-        modern = new_response()
+        modern = new_response(user_name_eng="SAMPLE NAME")
         legacy = {"success": True, "data": modern["content"], "message": "Success"}
         for created in ("2026-09-23 09:57:52.035098", "2026-09-23 09:57:52.035099",
                         "2026-09-23 09:57:52.035100"):
@@ -71,11 +71,73 @@ class ResponseFormatsTest(unittest.TestCase):
                     self.assertEqual("Success", record["shadowMessage"])
                     self.assertEqual([], record["mismatches"])
                     for key, values in record["values"].items():
-                        self.assertEqual({"ekyc": modern["content"][key],
-                                          "shadow": modern["content"][key]}, values)
-                        self.assertEqual(key != "user_name", record["fields"][key]["comparable"])
+                        expected = modern["content"]["user_name_eng" if key == "user_name" else key]
+                        self.assertEqual({"ekyc": expected, "shadow": expected}, values)
+                        self.assertTrue(record["fields"][key]["comparable"])
+                        self.assertTrue(record["fields"][key]["matched"])
                     self.assertIsNone(record["ssaEkyc"])
                     self.assertIsNone(record["ssaShadow"])
+
+    def test_dashboard_selects_populated_name_for_display_and_comparison(self):
+        cases = (
+            ({"user_name": "", "user_name_eng": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"user_name": None, "user_name_eng": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"user_name": " \t\n", "user_name_eng": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"user_name_eng": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"userName": "", "userNameEng": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"user_name": "", "userName": "SAMPLE NAME", "user_name_eng": "OTHER"}, "SAMPLE NAME"),
+            ({"user_name": "SAMPLE NAME", "user_name_eng": "OTHER"}, "SAMPLE NAME"),
+            ({"userName": "SAMPLE NAME", "userNameEng": "OTHER"}, "SAMPLE NAME"),
+            ({"user_name_eng": " sample  name "}, " sample  name "),
+            ({"user_name": "SAMPLE NAME"}, "SAMPLE NAME"),
+            ({"user_name": "", "user_name_eng": " \t"}, None),
+            ({"user_name": None, "user_name_eng": None}, None),
+            ({}, None),
+        )
+        reference = {"success": True, "data": {
+            "userName": "SAMPLE NAME", "passportNo": "SAMPLE123",
+        }}
+        for names, expected in cases:
+            data = {"passport_no": "SAMPLE123", **names}
+            for response in ({"success": True, "data": data},
+                             {"result": {"code": "G0001", "message": "Success"}, "content": data}):
+                for side in ("ekyc", "shadow"):
+                    with self.subTest(names=names, response=response, side=side):
+                        pair = (response, reference) if side == "ekyc" else (reference, response)
+                        record = records_from_rows([sample_row(*pair)])[0]
+                        self.assertEqual(expected, record["values"]["user_name"][side])
+                        self.assertEqual(expected is not None, record["fields"]["user_name"]["comparable"])
+                        self.assertEqual(expected is not None, record["fields"]["user_name"]["matched"])
+                        self.assertEqual(expected is None, "user_name" in record["mismatches"])
+
+    def test_dashboard_compares_different_english_names(self):
+        record = records_from_rows([sample_row(
+            new_response(user_name_eng="SAMPLE NAME"),
+            new_response(user_name_eng="OTHER NAME"),
+        )])[0]
+        self.assertEqual({"ekyc": "SAMPLE NAME", "shadow": "OTHER NAME"},
+                         record["values"]["user_name"])
+        self.assertTrue(record["fields"]["user_name"]["comparable"])
+        self.assertFalse(record["fields"]["user_name"]["matched"])
+        self.assertEqual(["user_name"], record["mismatches"])
+
+    def test_id_type_is_detail_metadata_and_keeps_ocr_comparisons_unchanged(self):
+        for fields, expected in (({"id_type": "3"}, "3"), ({"idType": 4}, 4),
+                                 ({"id_type": "", "idType": "4"}, "4"),
+                                 ({"id_type": " \t"}, None), ({"id_type": None}, None),
+                                 ({}, None), ({"id_type": 0}, 0)):
+            modern = new_response(user_name_eng="SAMPLE NAME")
+            modern["content"].pop("id_type")
+            modern["content"].update(fields)
+            legacy = {"success": True, "data": {**modern["content"], "id_type": "9", "idType": "9"}}
+            for ekyc, shadow, expected_values in ((legacy, modern, ("9", expected)),
+                                                  (modern, legacy, (expected, "9"))):
+                with self.subTest(fields=fields, expected_values=expected_values):
+                    record = records_from_rows([sample_row(ekyc, shadow)])[0]
+                    self.assertEqual(expected_values, (record["idTypeEkyc"], record["idTypeShadow"]))
+                    self.assertEqual(8, len(record["fields"]))
+                    self.assertEqual([], record["mismatches"])
+                    self.assertTrue(all(field["matched"] for field in record["fields"].values()))
 
     def test_dashboard_compares_new_content_with_legacy_camel_case(self):
         row = sample_row({"success": True, "data": {
