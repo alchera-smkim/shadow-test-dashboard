@@ -252,3 +252,23 @@ docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-
 `--report-id`는 외부 요청이나 DB 변경 없이 모든 실행의 해당 행 이력을 출력한다. 이전 버전이 기록하지 않은 HTTP 응답은 복구할 수 없으며, 업데이트 후 재요청한 시점부터 남는다. 일반 실행에서 한쪽이라도 실패하면 `incomplete quram=failed shadow=succeeded`처럼 출력하고 종료 코드 1을 반환한다. HTTP 400·401·403 등은 같은 실행 안에서 재시도하지 않는다. 네트워크 오류·408·429·5xx만 설정된 횟수만큼 재시도한다. HTTP 2xx라도 `success=false`, 새 형식의 실패 코드 또는 SSA 두 값 누락이면 성공으로 저장하지 않는다.
 
 기본 User-Agent는 `shadow-ssa-backfill/1.0`이며 `*_HEADERS_JSON`으로 재정의할 수 있다. 새 코드는 서버에 전달한 뒤 `docker compose up -d --build --force-recreate shadow-dashboard`로 반영해야 한다. 자동 백필은 `SSA_BACKFILL_ENABLED=true`이고 종료일이 유효할 때만 실행된다.
+
+## 10/01 이후 DB 행 누락 이미지 1회성 복구
+
+`shadow_app.backfill_missing_results`는 `data/images`와 `LEGACY_IMAGE_DIR`의 모든 ZIP·`.enc` 파일을 재귀 검색한다. `shadow/{customerId}_{transactionId}_{attemptId}.bin` 이미지에서 요청 식별자를 복원하고, 동일 고객사/transaction/attempt의 원본 결과 행이 없는 요청을 처리한다. 현재 고객사 Shadow ON/OFF는 제한하지 않는다. crop/face 이미지는 별도 OCR 요청으로 중복 처리하지 않는다.
+
+시작 범위는 **2026-10-01 18:01:00 KST 초과**, 종료 범위(`--until`)는 미포함이다. 요청 원본 시각은 이미지로 복원할 수 없으므로 백업 `*_file_results.csv`·과거 manifest의 `last_modified`(S3 객체 수정 시각)를 `created_at`으로 사용한다. CSV에 시각이 없는 이미지와 식별자를 복원할 수 없는 이미지는 `unresolved_keys`로 출력하고 제외한다. ZIP 날짜나 파일 수정 시각을 요청 시각으로 추정하지 않는다. 미해결 이미지가 있으면 종료 코드 1을 반환하므로 전체 복구 전에 목록을 확인한다.
+
+```bash
+# 서버에 새 코드 반영
+docker compose up -d --build shadow-dashboard
+# 대상 목록만 확인: API 호출 및 DB 쓰기 없음
+docker compose exec shadow-dashboard python -m shadow_app.backfill_missing_results
+# 전체 대상 OCR+SSA 호출 및 로컬 shadow.db 저장
+docker compose exec shadow-dashboard python -m shadow_app.backfill_missing_results --apply
+docker compose restart shadow-dashboard
+```
+
+`--image-dir /data/images --image-dir /legacy-images`로 경로를 명시할 수 있다. `--since`, `--until`, 반복 가능한 `--customer-id`, `--limit`, `--local-db`, `--delay`도 지원한다. eKYC는 기존 `QURAM_SSA_*` 인증/URL, Shadow는 `SHADOW_SSA_*`를 사용하고 두 요청 모두 `ssa_mode=true`로 OCR+SSA를 호출한다. 이 스크립트는 HTTP 자동 재시도를 끄고 provider별 한 번만 호출한다. 성공 응답 전체를 각각 `ekyc_result`/`shadow_result`에 저장하며 한쪽 실패여도 다른 쪽을 처리한다. 평문 이미지는 메모리에서만 복호화한다. 운영 MySQL에는 접속하지 않는다.
+
+복구 행 ID는 `image-backfill:<S3 키 SHA256>`이며 원본 DB ID가 아니다. `image_result_backfill_calls`에 호출 전 `started`, 완료 후 `succeeded`/`failed`를 저장한다. 재실행 시 기존 호출은 모두 건너뛰고 아직 호출하지 않은 provider만 처리한다. 중단 후 `started`가 남으면 실제 전송 여부를 확정할 수 없으므로 자동 재호출하지 않는다. 실패·중단 이력 또는 미해결 이미지가 있으면 종료 코드 1이다. 이미지 읽기·복호화 실패는 호출 이력을 만들지 않아 이미지 보정 후 재실행할 수 있다. 향후 원본 DB에 같은 요청이 뒤늦게 생기면 원본 ID와 복구 ID가 다르므로 별도 중복 정리가 필요하다.
