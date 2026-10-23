@@ -65,3 +65,9 @@ data/
 ssh/
 
 .claude
+
+# Local audit output may include OCR responses and request identifiers
+/logs/
+
+# Copies assembled for one-off delivery
+/deliverables/

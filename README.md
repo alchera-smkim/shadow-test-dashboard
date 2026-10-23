@@ -31,7 +31,7 @@ S3 백업은 `PREFIXES`가 비어 있으면 전체 객체를 대상으로 하며
 ### 1. 설정 파일 준비
 
 ```bash
-cp .env.example .env
+touch .env
 mkdir -p data ssh
 chmod 700 ssh
 ```
@@ -122,7 +122,7 @@ docker compose restart shadow-dashboard
 | `CUSTOMER_IDS` | 빈 값 | S3 백업 고객사 제한, 쉼표 구분 |
 | `DASHBOARD_PORT` | `8765` | 테스트 서버 공개 포트 |
 
-전체 예시는 [.env.example](.env.example)에 있다.
+위 환경 변수와 아래 백필 API 설정을 실제 환경에 맞게 `.env`에 지정한다.
 
 ## 데이터와 이미지 경로
 

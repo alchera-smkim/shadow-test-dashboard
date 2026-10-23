@@ -65,7 +65,7 @@ python3 -m http.server 8080 --directory shadow_app/dashboard/dist
 
 ## 운영 연결
 
-통합 실행은 프로젝트 루트의 `docker-compose.yml`과 `.env.example`을 사용한다. 앱 내부 스케줄러가 매일 03:00 KST에 S3 이미지를 백업하고, 이어서 운영 DB를 증분 동기화한 뒤 로컬 이미지 연결과 대시보드를 갱신한다. 별도의 시간 단위 DB 동기화 작업은 없다. `PREFIXES`가 비어 있으면 전체 S3 객체를 백업한다.
+통합 실행은 프로젝트 루트의 `docker-compose.yml`과 실제 환경에 맞게 준비한 `.env`를 사용한다. 앱 내부 스케줄러가 매일 03:00 KST에 S3 이미지를 백업하고, 이어서 운영 DB를 증분 동기화한 뒤 로컬 이미지 연결과 대시보드를 갱신한다. 별도의 시간 단위 DB 동기화 작업은 없다. `PREFIXES`가 비어 있으면 전체 S3 객체를 백업한다.
 
 SQLite 파일, 이미지 ZIP, 다운로드 인덱스와 로그는 모두 `/data` volume에 저장된다. 집계 기준은 MySQL 세션 시간대(`SOURCE_DB_TIME_ZONE`, 기본 `+09:00`)가 적용된 `created_at`이다. 설정 동기화에는 `ais-kyc` V9의 여섯 문서 컬럼(`idcard`, `driver_license`, `passport`, `passport_overseas`, `alien`, `alien_back`)이 필요하다. 기존 로컬 SQLite에는 이 컬럼을 자동 추가한다.
 

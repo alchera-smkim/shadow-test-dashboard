@@ -8,6 +8,8 @@ download/
 logs/
 ssh/
 scripts/
+patches/
+deliverables/
 tests/
 **/__pycache__/
 **/*.pyc
