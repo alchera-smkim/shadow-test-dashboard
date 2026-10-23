@@ -90,3 +90,42 @@ def set_ssa_fields(response: dict, real: Any, confidence: Any) -> None:
     data["id_real"] = real
     data["id_confidence"] = confidence
     response[response_data_key(response)] = data
+
+
+# Only recognized OCR fields are merged; transport metadata stays untouched.
+OCR_KEYS = (
+    ("mrz1",), ("mrz2",), ("gender",), ("user_name", "userName"),
+    ("user_name_eng", "userNameEng"), ("birth_date", "birthDate"),
+    ("expiry_date", "expiryDate"), ("passport_no", "passportNo"),
+    ("nationality",), ("id_type", "idType"),
+    ("jumin_no1", "juminNo1"), ("jumin_no2", "juminNo2"),
+    ("issue_date", "issueDate"), ("driver_no", "driverNo"),
+    ("expiry_date1", "expiryDate1"), ("expiry_date2", "expiryDate2"),
+    ("serial_no", "serialNo"), ("driver_type", "driverType"),
+    ("country",), ("country_code", "countryCode"), ("visa",),
+    ("issue_no", "issueNo"), ("issue_no1", "issueNo1"),
+    ("issue_no2", "issueNo2"), ("permission_date", "permissionDate"),
+)
+
+
+def populated_ocr(value: Any) -> bool:
+    return value is not None and (not isinstance(value, str) or bool(value.strip())) and value != []
+
+
+def fill_missing_ocr(response: dict, incoming: dict) -> list[str]:
+    """Fill absent OCR aliases without replacing populated values or metadata."""
+    source = response_data(incoming)
+    target = dict(response_data(response))
+    changed = []
+    for aliases in OCR_KEYS:
+        if any(populated_ocr(target.get(k)) for k in aliases):
+            continue
+        key = next((k for k in aliases if populated_ocr(source.get(k))), None)
+        if key is None:
+            continue
+        target_key = next((k for k in aliases if k in target), key)
+        target[target_key] = source[key]
+        changed.append(target_key)
+    if changed:
+        response[response_data_key(response)] = target
+    return changed

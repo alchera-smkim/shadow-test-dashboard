@@ -39,6 +39,7 @@ from shadow_app.responses import (
     response_data,
     response_state,
     set_ssa_fields,
+    fill_missing_ocr,
 )
 
 
@@ -146,10 +147,12 @@ def parse_result(value: Any) -> dict[str, Any]:
     return {"success": True, "data": {}}
 
 
-def merge_ssa_fields(original: Any, real: Any, confidence: Any) -> str:
+def merge_ssa_fields(original: Any, real: Any, confidence: Any, incoming: dict | None = None) -> str:
     """Preserve the OCR response and replace only normalized SSA values."""
     result = parse_result(original)
     set_ssa_fields(result, real, confidence)
+    if incoming is not None:
+        fill_missing_ocr(result, incoming)
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -345,7 +348,10 @@ class ProviderSettings:
     @classmethod
     def from_env(cls, prefix: str, name: str) -> "ProviderSettings":
         if prefix == "QURAM_SSA":
-            url = endpoint_url(f"{prefix}_URL", "USEB_API_ADDRESS", "/ocr/passport-overseas")
+            base_variable = ("OCR_PASSPORT_OVERSEAS_API_ADDRESS"
+                             if os.environ.get("OCR_PASSPORT_OVERSEAS_API_ADDRESS", "").strip()
+                             else "USEB_API_ADDRESS")
+            url = endpoint_url(f"{prefix}_URL", base_variable, "/ocr/passport-overseas")
             auth_url = endpoint_url(f"{prefix}_AUTH_URL", "USEB_AUTH_API_ADDRESS", "/oauth/token")
             default_basic_auth = (
                 os.environ.get(f"{prefix}_BASIC_AUTH", "").strip()
@@ -398,6 +404,7 @@ class ProviderSettings:
     def request(
         self, image: bytes, filename: str, row: Mapping[str, Any],
         on_attempt: Callable[[dict], None] | None = None,
+        on_payload: Callable[[dict], None] | None = None,
     ) -> Any:
         for attempt in range(1, self.retries + 2):
             started = time.monotonic()
@@ -467,6 +474,8 @@ class ProviderSettings:
             event["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             event["will_retry"] = retryable and attempt <= self.retries
             # Persistence failures must not be retried as HTTP requests.
+            if pair is not None and on_payload is not None:
+                on_payload(payload)
             if on_attempt is not None:
                 on_attempt(event)
             if pair is not None:
@@ -563,6 +572,8 @@ def update_local_results(
     quram: tuple[Any, Any] | None,
     shadow: tuple[Any, Any] | None,
     event: dict | None = None,
+    quram_response: dict | None = None,
+    shadow_response: dict | None = None,
 ) -> None:
     """Save an attempt and any successful provider result in one transaction."""
     store = LocalStore(path)
@@ -578,8 +589,8 @@ def update_local_results(
         if quram is not None or shadow is not None:
             connection.execute(
                 "UPDATE shadow_results SET ekyc_result=?,shadow_result=? WHERE id=?",
-                (merge_ssa_fields(current[0], *quram) if quram is not None else current[0],
-                 merge_ssa_fields(current[1], *shadow) if shadow is not None else current[1],
+                (merge_ssa_fields(current[0], *quram, incoming=quram_response) if quram is not None else current[0],
+                 merge_ssa_fields(current[1], *shadow, incoming=shadow_response) if shadow is not None else current[1],
                  row_id),
             )
             # JSON null represents a provider without an override. The original
@@ -643,6 +654,11 @@ def process_providers(
                         status=reason)
             continue
 
+        received = {}
+
+        def remember(payload):
+            received["payload"] = payload
+
         def record(event):
             detail = {
                 **event, "run_id": run_id, "id": row["id"], "provider": name,
@@ -658,6 +674,8 @@ def process_providers(
                     pair if name == "quram" else None,
                     pair if name == "shadow" else None,
                     event=detail,
+                    quram_response=received.get("payload") if name == "quram" and pair else None,
+                    shadow_response=received.get("payload") if name == "shadow" and pair else None,
                 )
             audit_write(audit, **detail)
             LOG.log(
@@ -667,7 +685,7 @@ def process_providers(
             )
 
         try:
-            provider.request(image, image_filename(str(row["id"]), image), row, on_attempt=record)
+            provider.request(image, image_filename(str(row["id"]), image), row, on_attempt=record, on_payload=remember)
             statuses[name] = "succeeded"
         except ProviderRequestError:
             statuses[name] = "failed"

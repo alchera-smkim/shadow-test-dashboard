@@ -98,6 +98,9 @@ class ShadowNameBackfillTest(unittest.TestCase):
 
     def test_default_command_only_lists_without_initializing_writing_or_calling_api(self):
         self.put([self.row()])
+        with self.store.connect() as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
         before = self.path.read_bytes()
         with patch("urllib.request.urlopen") as http, \
                 patch("shadow_app.backfill_shadow_names.LocalStore") as store, \

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from shadow_app.responses import fill_missing_names, set_ssa_fields
+from shadow_app.responses import fill_missing_names, set_ssa_fields, fill_missing_ocr
 
 
 RESULT_COLUMNS = (
@@ -143,6 +143,20 @@ class LocalStore:
             # Serialize source refreshes with local backfill writes.
             db.execute("BEGIN IMMEDIATE")
             for item in values:
+                existing = db.execute(
+                    "SELECT ekyc_result,shadow_result FROM shadow_results WHERE id=? AND transaction_id IS ? AND attempt_id IS ?",
+                    (item[0], item[RESULT_COLUMNS.index("transaction_id")], item[RESULT_COLUMNS.index("attempt_id")]),
+                ).fetchone()
+                if existing is not None:
+                    for column, previous in zip(("ekyc_result", "shadow_result"), existing):
+                        index = RESULT_COLUMNS.index(column)
+                        try:
+                            incoming = json.loads(item[index]) if item[index] else {}
+                            saved = json.loads(previous) if previous else {}
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(incoming, dict) and isinstance(saved, dict) and fill_missing_ocr(incoming, saved):
+                            item[index] = json.dumps(incoming, ensure_ascii=False, separators=(",", ":"))
                 override = db.execute(
                     "SELECT quram,shadow FROM ssa_backfills WHERE id=?", (item[0],)
                 ).fetchone()

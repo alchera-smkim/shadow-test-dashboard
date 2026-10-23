@@ -237,9 +237,12 @@ class ResponseFormatsTest(unittest.TestCase):
             saved = store.list_results()[0]
             self.assertEqual(new_response(id_real=False, id_confidence=0),
                              json.loads(saved["ekyc_result"]))
-            self.assertEqual({"success": True, "data": {
-                "passportNo": "OLD", "id_real": True, "id_confidence": 0.8,
-            }}, json.loads(saved["shadow_result"]))
+            shadow_data = json.loads(saved["shadow_result"])["data"]
+            self.assertEqual("OLD", shadow_data["passportNo"])
+            self.assertNotIn("passport_no", shadow_data)
+            self.assertEqual("SYNTHETIC MRZ ONE", shadow_data["mrz1"])
+            self.assertTrue(shadow_data["id_real"])
+            self.assertEqual(0.8, shadow_data["id_confidence"])
 
             # A later source sync may change both OCR fields and the response envelope.
             incoming = sample_row(new_response(passport_no="UPDATED"), new_response())
