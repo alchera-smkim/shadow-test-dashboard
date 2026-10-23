@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from shadow_app.responses import fill_missing_names, set_ssa_fields, fill_missing_ocr
+from shadow_app.contracts import DOCUMENTS
 
 
 RESULT_COLUMNS = (
     "id", "transaction_id", "s3_image_url", "ekyc_result", "attempt_id",
     "customer_id", "requested_operations", "shadow_result", "error_details",
     "created_at", "ekyc_provider_elapsed_ms", "shadow_provider_elapsed_ms",
-    "customer_name",
+    "customer_name", "document_type", "request_path",
 )
 
 
@@ -108,7 +109,14 @@ class LocalStore:
             columns = {row[1] for row in db.execute("PRAGMA table_info(job_runs)")}
             if "last_success_at" not in columns:
                 db.execute("ALTER TABLE job_runs ADD COLUMN last_success_at TEXT")
+            config_columns = {row[1] for row in db.execute("PRAGMA table_info(shadow_configs)")}
+            for column in DOCUMENTS:
+                if column not in config_columns:
+                    db.execute(f"ALTER TABLE shadow_configs ADD COLUMN {column} INTEGER")
             result_columns = {row[1] for row in db.execute("PRAGMA table_info(shadow_results)")}
+            for column in ("document_type", "request_path"):
+                if column not in result_columns:
+                    db.execute(f"ALTER TABLE shadow_results ADD COLUMN {column} TEXT")
             if "local_image_path" not in result_columns:
                 db.execute("ALTER TABLE shadow_results ADD COLUMN local_image_path TEXT")
             db.execute(
@@ -144,10 +152,15 @@ class LocalStore:
             db.execute("BEGIN IMMEDIATE")
             for item in values:
                 existing = db.execute(
-                    "SELECT ekyc_result,shadow_result FROM shadow_results WHERE id=? AND transaction_id IS ? AND attempt_id IS ?",
+                    "SELECT ekyc_result,shadow_result,request_path FROM shadow_results WHERE id=? AND transaction_id IS ? AND attempt_id IS ?",
                     (item[0], item[RESULT_COLUMNS.index("transaction_id")], item[RESULT_COLUMNS.index("attempt_id")]),
                 ).fetchone()
                 if existing is not None:
+                    # Keep a verified historical route when older source rows
+                    # have no path. A real source value still takes precedence.
+                    path_index = RESULT_COLUMNS.index("request_path")
+                    if not (item[path_index] or "").strip():
+                        item[path_index] = existing["request_path"]
                     for column, previous in zip(("ekyc_result", "shadow_result"), existing):
                         index = RESULT_COLUMNS.index(column)
                         try:
@@ -198,20 +211,7 @@ class LocalStore:
                 f"SELECT {','.join(RESULT_COLUMNS)},local_image_path "
                 f"FROM shadow_results{where} ORDER BY created_at,id"
             ).fetchall()
-            attempts = db.execute(
-                "SELECT a.row_id,a.provider,a.detail_json FROM ssa_backfill_attempts a "
-                "JOIN (SELECT row_id,provider,MAX(sequence) AS seq FROM ssa_backfill_attempts "
-                "GROUP BY row_id,provider) latest ON a.sequence=latest.seq"
-            ).fetchall()
-        latest = {}
-        for attempt in attempts:
-            try:
-                event = json.loads(attempt["detail_json"])
-            except (ValueError, TypeError):
-                continue
-            if isinstance(event, dict):
-                latest.setdefault(attempt["row_id"], {})[attempt["provider"]] = event
-        return [{**dict(row), "ssa_backfill": latest.get(row["id"], {})} for row in rows]
+        return [dict(row) for row in rows]
 
     def replace_image_paths(self, paths_by_id: Mapping[str, str]) -> int:
         """Replace the complete local-image association snapshot atomically."""
@@ -248,14 +248,15 @@ class LocalStore:
                 int(bool(row.get("enabled"))),
                 self._text(row.get("updated_at")),
                 now,
+                *(row.get(column) for column in DOCUMENTS),
             )
             for row in rows
         ]
         with self.connect() as db:
             db.execute("DELETE FROM shadow_configs")
             db.executemany(
-                "INSERT INTO shadow_configs(customer_id,customer_name,enabled,updated_at,synced_at) "
-                "VALUES(?,?,?,?,?)",
+                "INSERT INTO shadow_configs(customer_id,customer_name,enabled,updated_at,synced_at,"
+                + ','.join(DOCUMENTS) + ") VALUES(" + ','.join('?' for _ in range(5 + len(DOCUMENTS))) + ")",
                 values,
             )
             db.execute(
@@ -268,7 +269,7 @@ class LocalStore:
     def list_configs(self) -> list[dict]:
         with self.connect() as db:
             rows = db.execute(
-                "SELECT customer_id,customer_name,enabled,updated_at "
+                "SELECT customer_id,customer_name,enabled,updated_at," + ','.join(DOCUMENTS) + " "
                 "FROM shadow_configs ORDER BY enabled DESC, CAST(customer_id AS INTEGER)"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -322,7 +323,7 @@ class LocalStore:
                 "SELECT MAX(created_at) FROM shadow_results WHERE local_image_path IS NOT NULL"
             ).fetchone()[0]
             configs = [dict(row) for row in db.execute(
-                "SELECT customer_id,customer_name,enabled,updated_at "
+                "SELECT customer_id,customer_name,enabled,updated_at," + ','.join(DOCUMENTS) + " "
                 "FROM shadow_configs ORDER BY enabled DESC, CAST(customer_id AS INTEGER)"
             )]
             state = db.execute(

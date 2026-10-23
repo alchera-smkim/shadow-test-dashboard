@@ -17,7 +17,7 @@ from shadow_app.backfill_ssa import (
     merge_ssa_fields,
     process_providers,
 )
-from shadow_app.dashboard.generator import COLUMNS, records_from_rows
+from shadow_app.dashboard.generator import COLUMNS, records_from_rows, backfill_summary
 from shadow_app.database.store import LocalStore
 
 
@@ -121,23 +121,44 @@ class ResponseFormatsTest(unittest.TestCase):
         self.assertFalse(record["fields"]["user_name"]["matched"])
         self.assertEqual(["user_name"], record["mismatches"])
 
-    def test_id_type_is_detail_metadata_and_keeps_ocr_comparisons_unchanged(self):
-        for fields, expected in (({"id_type": "3"}, "3"), ({"idType": 4}, 4),
-                                 ({"id_type": "", "idType": "4"}, "4"),
-                                 ({"id_type": " \t"}, None), ({"id_type": None}, None),
-                                 ({}, None), ({"id_type": 0}, 0)):
+    def test_id_type_is_compared_across_formats_and_aliases(self):
+        for fields, expected, matched in (
+            ({"id_type": "3"}, "3", True), ({"idType": 3}, 3, True),
+            ({"idType": " 3 "}, " 3 ", True), ({"idType": 4}, 4, False),
+            ({"id_type": "", "idType": "4"}, "4", False),
+            ({"idType": None, "id_type": "3"}, "3", True),
+            ({"id_type": " \t"}, None, False), ({"id_type": None}, None, False),
+            ({}, None, False), ({"id_type": 0}, 0, False),
+        ):
             modern = new_response(user_name_eng="SAMPLE NAME")
             modern["content"].pop("id_type")
             modern["content"].update(fields)
-            legacy = {"success": True, "data": {**modern["content"], "id_type": "9", "idType": "9"}}
-            for ekyc, shadow, expected_values in ((legacy, modern, ("9", expected)),
-                                                  (modern, legacy, (expected, "9"))):
+            legacy = {"success": True, "data": {**modern["content"], "id_type": "3", "idType": "3"}}
+            for ekyc, shadow, expected_values in ((legacy, modern, ("3", expected)),
+                                                  (modern, legacy, (expected, "3"))):
                 with self.subTest(fields=fields, expected_values=expected_values):
                     record = records_from_rows([sample_row(ekyc, shadow)])[0]
-                    self.assertEqual(expected_values, (record["idTypeEkyc"], record["idTypeShadow"]))
-                    self.assertEqual(8, len(record["fields"]))
-                    self.assertEqual([], record["mismatches"])
-                    self.assertTrue(all(field["matched"] for field in record["fields"].values()))
+                    self.assertEqual(dict(zip(("ekyc", "shadow"), expected_values)),
+                                     record["values"]["id_type"])
+                    self.assertEqual(9, len(record["fields"]))
+                    self.assertEqual({"comparable": expected is not None,
+                                      "matched": matched, "mismatched": not matched},
+                                     record["fields"]["id_type"])
+                    self.assertEqual([] if matched else ["id_type"], record["mismatches"])
+                    self.assertTrue(all(field["matched"] for key, field in record["fields"].items()
+                                        if key != "id_type"))
+
+    def test_missing_id_types_are_not_compared(self):
+        for fields in ({}, {"id_type": None}, {"idType": ""}, {"id_type": " \t"}):
+            with self.subTest(fields=fields):
+                record = records_from_rows([sample_row(
+                    {"success": True, "data": {"passportNo": "SAMPLE123", **fields}},
+                    new_response(id_type=None),
+                )])[0]
+                self.assertEqual({"ekyc": None, "shadow": None}, record["values"]["id_type"])
+                self.assertEqual({"comparable": False, "matched": False, "mismatched": False},
+                                 record["fields"]["id_type"])
+                self.assertNotIn("id_type", record["mismatches"])
 
     def test_dashboard_compares_new_content_with_legacy_camel_case(self):
         row = sample_row({"success": True, "data": {
@@ -211,21 +232,23 @@ class ResponseFormatsTest(unittest.TestCase):
             if payload is rejected:
                 row = sample_row(new_response(), new_response())
                 row["ssa_backfill"] = {"quram": events[0]}
-                summary = records_from_rows([row])[0]["ssaBackfill"]["quram"]
+                summary = backfill_summary(row["ssa_backfill"])["quram"]
+                self.assertNotIn("ssaBackfill", records_from_rows([row])[0])
                 self.assertEqual("E0001", summary["code"])
                 self.assertEqual("SSA failed", summary["message"])
 
+    @patch.dict("os.environ", {"SHADOW_BACKFILL_LEGACY_UNTIL": "2026-09-24"})
     def test_backfill_new_responses_survive_sync_and_skip_completed_providers(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "shadow.db"
             store = LocalStore(path)
-            row = sample_row(new_response(), {"success": True, "data": {"passportNo": "OLD"}})
+            row = sample_row(new_response(id_type="4"), {"success": True, "data": {"passportNo": "OLD"}})
             store.upsert_results([row])
             store.replace_image_paths({"1": row["local_image_path"]})
             self.assertEqual(1, len(load_candidates(path, (), "", "", None, False, True)))
             with patch("urllib.request.urlopen", side_effect=[
-                self.http_response(new_response(id_Real=False, id_confidence=0)),
-                self.http_response(new_response(idReal=True, idConfidence=0.8)),
+                self.http_response(new_response(id_type="4", id_Real=False, id_confidence=0)),
+                self.http_response(new_response(id_type="4", idReal=True, idConfidence=0.8)),
             ]):
                 audit = io.StringIO()
                 statuses = process_providers(
@@ -235,7 +258,7 @@ class ResponseFormatsTest(unittest.TestCase):
             self.assertEqual({"quram": "succeeded", "shadow": "succeeded"}, statuses)
             self.assertNotIn("SAMPLE123", audit.getvalue())
             saved = store.list_results()[0]
-            self.assertEqual(new_response(id_real=False, id_confidence=0),
+            self.assertEqual(new_response(id_type="4", id_real=False, id_confidence=0),
                              json.loads(saved["ekyc_result"]))
             shadow_data = json.loads(saved["shadow_result"])["data"]
             self.assertEqual("OLD", shadow_data["passportNo"])
@@ -244,20 +267,21 @@ class ResponseFormatsTest(unittest.TestCase):
             self.assertTrue(shadow_data["id_real"])
             self.assertEqual(0.8, shadow_data["id_confidence"])
 
+
             # A later source sync may change both OCR fields and the response envelope.
-            incoming = sample_row(new_response(passport_no="UPDATED"), new_response())
+            incoming = sample_row(new_response(id_type="4", passport_no="UPDATED"), new_response(id_type="4"))
             store.upsert_results([incoming])
             saved = store.list_results()[0]
-            self.assertEqual(new_response(passport_no="UPDATED", id_real=False, id_confidence=0),
+            self.assertEqual(new_response(id_type="4", passport_no="UPDATED", id_real=False, id_confidence=0),
                              json.loads(saved["ekyc_result"]))
-            self.assertEqual(new_response(id_real=True, id_confidence=0.8),
+            self.assertEqual(new_response(id_type="4", id_real=True, id_confidence=0.8),
                              json.loads(saved["shadow_result"]))
             record = records_from_rows([saved])[0]
             self.assertIs(False, record["ssaEkyc"])
             self.assertIs(True, record["ssaShadow"])
             self.assertEqual("UPDATED", record["values"]["passport_no"]["ekyc"])
-            self.assertEqual("Success", record["ssaBackfill"]["quram"]["message"])
-            self.assertEqual("G0001", record["ssaBackfill"]["shadow"]["code"])
+            self.assertNotIn("ssaBackfill", record)
+            self.assertNotIn("ssaSources", record)
             self.assertEqual([], load_candidates(path, (), "", "", None, False, True))
             self.assertEqual(1, len(load_candidates(path, (), "", "", None, True, True)))
             with patch("urllib.request.urlopen") as http:

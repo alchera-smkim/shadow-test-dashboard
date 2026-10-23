@@ -20,7 +20,7 @@ S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
 | 이미지 백업 + 운영 DB 동기화 + 임시 SSA 백필 | 매일 03:00 KST | `/data/shadow.db`, 서버 `./data/images` | 기존 데이터로 계속 서비스하고 다음 실행 때 재시도 |
 | 대시보드 | 컨테이너 실행 중 상시 | 메모리에서 HTML 생성 | 최근 정상 데이터 표시 |
 
-매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 동기화할 때 `customers` 테이블을 조인하며 `ocr_ssa_shadow_configs`도 읽어 고객사별 현재 ON/OFF 설정을 표시한다. 설정 행이 없는 고객사는 OFF로 표시된다.
+매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 `customers`를 조인하고 `ocr_ssa_shadow_configs`를 읽어 고객사별 다섯 신분증 그룹의 OFF/OCR/SSA/OCR+SSA 설정을 표시한다. 주민등록증/운전면허증은 `idcard` 값만 표시하고 전체 실행이 OFF인 고객사의 선택 칩은 회색으로 표시한다. 기존 여섯 설정 컬럼은 유지한다. eKYC의 공용 `/ocr/idcard-driver` 실행은 `idcard`만 사용하고 `driver_license`는 실행 판단에서 제외한다. 문서 값 0은 OCR이며 NULL만 OFF다. 설정 동기화에는 ais-kyc V9 문서 컬럼이 필요하고 기존 SQLite 컬럼은 자동 추가한다. 신분증 필터·목록·상세는 저장된 `request_path`만으로 구분하며 `/api/ocr/idcard-driver`는 주민등록증/운전면허증, `/api/ocr/passport-overseas`는 해외여권으로 표시한다. OCR `id_type`, document_type 또는 현재 고객사 설정으로 과거 신분증을 추정하지 않는다. 요청 경로 컬럼이 없는 기존 원격 스키마도 동기화할 수 있으며, 경로 정보가 없는 행은 전체 목록에 —로 남기고 개별 신분증 필터에서 제외한다. 설정 행이 없는 고객사는 미사용으로 표시된다.
 
 OCR provider 구분은 JSON 내부 키의 camelCase/snake_case 형태를 추정하지 않고 운영 DB의 `ekyc_result`, `shadow_result` 컬럼을 그대로 따른다. 각 응답의 `data` 또는 `content`에서는 두 표기법을 모두 지원한다. 이름은 값이 있는 `user_name`/`userName`을 우선 사용하고, 없으면 `user_name_eng`/`userNameEng`를 상세 표시와 비교 집계에 사용한다. 필드 일치율의 양쪽 값 존재 건수는 `null`, 누락, 빈 문자열, 공백 문자열을 제외하고 두 결과에 실제 값이 모두 있는 행만 집계한다. 양쪽 provider에 OCR 데이터가 존재하는 요청에서 특정 필드만 한쪽에 있으면 해당 필드를 불일치로 표시한다. 한 provider의 비교 대상 OCR 필드가 모두 비어 있거나 양쪽 모두 해당 필드가 비어 있으면 비교 불가로 처리하고 OCR 필드 불일치에서는 제외한다. 요청 상세의 불일치 필드는 문자 단위 차이를 eKYC와 Shadow 색상으로 나누어 강조하며, 한쪽 값이 비어 있으면 `값 없음`으로 표시한다.
 
@@ -113,11 +113,12 @@ docker compose restart shadow-dashboard
 | `SYNC_ENABLED` | `true` | S3 백업 후 운영 DB 동기화 단계 실행 여부 |
 | `SYNC_OVERLAP_MINUTES` | `30` | 증분 커서 이전 재조회 범위 |
 | `SOURCE_DB_TIME_ZONE` | `+09:00` | MySQL 세션과 대시보드 집계 시간대 |
-| `SOURCE_CONFIG_TABLE` | `ocr_ssa_shadow_configs` | 고객사별 Shadow ON/OFF 설정 테이블 |
+| `SOURCE_CONFIG_TABLE` | `ocr_ssa_shadow_configs` | 고객사별 전체 실행 및 여섯 문서의 작업 설정 테이블 |
 | `S3_BACKUP_SCHEDULE` | `03:00` | 매일 이미지 백업·DB 동기화 통합 작업 시각 |
 | `S3_BACKUP_AT_START` | `false` | 시작 직후 통합 작업도 실행할지 여부 |
 | `SSA_BACKFILL_ENABLED` | `false` | 통합 작업 뒤 임시 SSA 백필 실행 여부 |
 | `SSA_BACKFILL_UNTIL` | 없음 | SSA 백필 마지막 실행일(포함, `YYYY-MM-DD`, 컨테이너 `TZ` 기준) |
+| `SHADOW_BACKFILL_LEGACY_UNTIL` | 없음 | 해외 여권 전용이었던 과거 구간의 종료 시각(미포함). 명시한 구간에서만 종류 미상/OCR 과거 SSA 보정 허용 |
 | `CUSTOMER_IDS` | 빈 값 | S3 백업 고객사 제한, 쉼표 구분 |
 | `DASHBOARD_PORT` | `8765` | 테스트 서버 공개 포트 |
 
@@ -166,7 +167,7 @@ python3 shadow_app/images/backup.py --dry-run --limit 3
 
 ## Shadow 이름 누락 1회성 보정
 
-`shadow_app.backfill_shadow_names`는 **로컬 SQLite**의 `shadow_results.shadow_result`에서 OCR은 성공했지만 `user_name`과 `user_name_eng`가 모두 비어 있는 행만 보정한다. 기존 `success`/`data`와 새 `result`/`content`, camelCase 이름 키도 지원한다. `null`, 누락, 빈 문자열, 공백 문자열은 이름 없음으로 처리한다. 이미 영문 이름이 저장되어 있거나 OCR이 실패·미상인 행은 제외한다. 로컬 이미지 경로가 연결된 행만 대상으로 하며 고객사의 현재 Shadow ON/OFF 설정과 관계없이 처리한다.
+`shadow_app.backfill_shadow_names`는 **로컬 SQLite**의 `shadow_results.shadow_result`에서 OCR은 성공했지만 `user_name`과 `user_name_eng`가 모두 비어 있는 행만 보정한다. 기존 `success`/`data`와 새 `result`/`content`, camelCase 이름 키도 지원한다. `null`, 누락, 빈 문자열, 공백 문자열은 이름 없음으로 처리한다. 이미 영문 이름이 저장되어 있거나 OCR이 실패·미상인 행은 제외한다. 로컬 이미지 경로가 연결된 행만 대상으로 하며 고객사의 현재 Shadow ON/OFF 설정과 관계없이 처리한다. 해외 여권으로 확인된 OCR/OCR+SSA 행만 대상이며 SSA-only와 다른 신분증은 제외한다. 종류 미상 과거 행은 해외 여권 전용 구간임을 확인하고 `SHADOW_BACKFILL_LEGACY_UNTIL`을 명시했을 때만 대상에 포함한다.
 
 새 코드를 서버에 반영한 뒤 `docker compose up -d --build shadow-dashboard`로 앱을 갱신한다. 아래 기본 실행은 **대상 수와 ID만 출력**하며, API 호출·DB 변경·이미지 복호화를 하지 않는다.
 
@@ -174,7 +175,7 @@ python3 shadow_app/images/backup.py --dry-run --limit 3
 docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_names
 ```
 
-`--apply`를 붙이면 로컬 백업 이미지를 메모리에서 복호화해 **Shadow에만** 다시 요청하고 이름을 SQLite에 저장한다. `SHADOW_SSA_*`의 URL·헤더·인증·파일 필드·폼·시간 제한·재시도 설정을 그대로 재사용하며, `ssa_mode`도 `SHADOW_SSA_FORM_JSON` 설정을 따른다. 응답에 SSA 결과가 함께 있어도 이름만 저장한다. 응답은 성공 상태와 값이 있는 이름을 모두 확인해야 저장된다. MySQL·Quram에는 접속하지 않으며 별도 스케줄에도 등록하지 않는다.
+`--apply`를 붙이면 로컬 백업 이미지를 메모리에서 복호화해 **Shadow에만** 다시 요청하고 이름을 SQLite에 저장한다. `SHADOW_SSA_*`의 URL·헤더·인증·파일 필드·폼·시간 제한·재시도 설정을 그대로 재사용하며, `ssa_mode`는 이름 보정에 맞게 항상 `false`로 지정한다. 응답에 SSA 결과가 함께 있어도 이름만 저장한다. 응답은 성공 상태와 값이 있는 이름을 모두 확인해야 저장된다. MySQL·Quram에는 접속하지 않으며 별도 스케줄에도 등록하지 않는다.
 
 ```bash
 # 원하는 경우 소량 먼저 적용
@@ -195,13 +196,15 @@ docker compose restart shadow-dashboard
 
 ## 과거 이미지 SSA 결과 1회성 보정
 
-`shadow_app.backfill_ssa`는 로컬 `shadow.db`에 이미지가 연결된 과거 행을 읽고, 이미지를 메모리에서 복호화한 뒤 Quram SSA와 Shadow SSA를 차례로 호출한다. Quram 응답은 `ekyc_result`, Shadow 응답은 `shadow_result`에 대응한다. 기존 OCR 응답 JSON 구조는 유지하고 `id_real`, `id_confidence`만 교체한다. 저장 위치는 기존 `success`/`data` 형식이면 `data`, 새 `result`/`content` 형식이면 `content`다.
+`shadow_app.backfill_ssa`는 로컬 `shadow.db`에 이미지가 연결된 과거 행을 읽고, 이미지를 메모리에서 복호화한 뒤 Quram SSA와 Shadow SSA를 차례로 호출한다. Quram 응답은 `ekyc_result`, Shadow 응답은 `shadow_result`에 대응한다. 기존 응답 JSON 구조를 유지하고 `id_real`, `id_confidence`를 교체한다. 성공 응답에 OCR 값이 있으면 기존 값이 없는 필드만 같은 결과 JSON에 채운다. camelCase/snake_case 별칭을 함께 확인하며 기존 이름과 OCR 값은 덮어쓰지 않는다. 별도 OCR 백필 테이블은 만들지 않는다. 재동기화 시 같은 transaction/attempt의 원본에서 OCR 필드가 누락되면 현재 로컬 결과의 값을 유지하고, 원본에 값이 있으면 그 값을 따른다. 저장 위치는 기존 `success`/`data` 형식이면 `data`, 새 `result`/`content` 형식이면 `content`다.
 
 2026-09-23 09:57:52.035099 요청 시점부터 확인된 `result`/`content` 응답은 대시보드와 백필 모두 지원한다. 날짜로 분기하지 않고 각 응답 구조를 읽으므로 이전 형식과 새 형식이 섞여 있어도 처리한다. 새 형식은 `result.code="G0001"`을 성공으로, 다른 비어 있지 않은 문자열 코드를 실패로 판정하고 `result.message`를 표시한다. `content.auto_confirm`은 SSA 판정으로 사용하지 않으며 SSA 두 값이 없으면 백필 대상에 남는다.
 
-기본 대상은 현재 `ocr_ssa_shadow_configs`가 OFF이거나 설정 행이 없는 고객사이며, 양쪽 결과에 SSA 값이 이미 있는 행은 제외된다. `--customer-id`를 명시하면 현재 ON/OFF와 관계없이 지정 고객사를 대상으로 한다. 실제 `ais-kyc` 계약과 동일하게 두 API 모두 `/ocr/passport-overseas`에 `image`, `ssa_mode=true` multipart 필드를 보낸다. Quram/USEB 요청은 `QURAM_SSA_AUTH_URL`에서 Basic credential로 JWT를 발급·캐시하여 Bearer 인증하고, 고객사별 credential이 다르면 `QURAM_SSA_BASIC_AUTH_BY_CUSTOMER_JSON`에 `{"123":"base64-credential"}` 형태로 지정한다. Shadow 요청은 별도 인증 헤더를 사용하지 않는다.
+문서/작업 범위는 해외 여권으로 확인된 SSA/OCR+SSA 행이다. 다른 신분증은 처리하지 않는다. 종류 미상 또는 OCR만 실행했던 과거 행은 해외 여권 전용 구간의 종료 시각을 `SHADOW_BACKFILL_LEGACY_UNTIL`로 명시했을 때만 허용한다. 작업 미상은 제외하며 `--force`와 `--all-configs`도 이 범위 제한을 우회하지 않는다.
 
-API 주소와 계약은 `.env`의 `QURAM_SSA_*`, `SHADOW_SSA_*`로 재정의할 수 있다. 헤더와 추가 form 필드는 JSON 객체로 적으며 form 값에는 `{transaction_id}`, `{attempt_id}`, `{customer_id}` 같은 행 필드를 사용할 수 있다. 응답의 SSA 값은 최상위와 `content`, `data`, `result`, `response`로 감싼 객체(중첩 포함)의 `id_Real`/`id_real`/`idReal` 및 `id_confidence`/`idConfidence` 표기를 지원한다. 완료 여부 검사와 재동기화 시 보정값 복원도 저장된 응답의 `data` 또는 `content`를 따른다.
+이 범위 안에서 기본 대상은 현재 `ocr_ssa_shadow_configs`가 OFF이거나 설정 행이 없는 고객사이며, 양쪽 결과에 SSA 값이 이미 있는 행은 제외된다. `--customer-id`를 명시하면 현재 ON/OFF와 관계없이 지정 고객사를 대상으로 한다. 실제 `ais-kyc` 계약과 동일하게 두 API 모두 `/ocr/passport-overseas`에 `image`, `ssa_mode=true` multipart 필드를 보낸다. Quram/USEB 요청은 `QURAM_SSA_AUTH_URL`에서 Basic credential로 JWT를 발급·캐시하여 Bearer 인증하고, 고객사별 credential이 다르면 `QURAM_SSA_BASIC_AUTH_BY_CUSTOMER_JSON`에 `{"123":"base64-credential"}` 형태로 지정한다. Shadow 요청은 별도 인증 헤더를 사용하지 않는다.
+
+API 주소와 계약은 `.env`의 `QURAM_SSA_*`, `SHADOW_SSA_*`로 재정의할 수 있다. Quram URL을 명시하지 않으면 `OCR_PASSPORT_OVERSEAS_API_ADDRESS`를 `USEB_API_ADDRESS`보다 우선 사용한다. 명시한 `QURAM_SSA_URL`이 최우선이다. 헤더와 추가 form 필드는 JSON 객체로 적으며 form 값에는 `{transaction_id}`, `{attempt_id}`, `{customer_id}` 같은 행 필드를 사용할 수 있다. 응답의 SSA 값은 최상위와 `content`, `data`, `result`, `response`로 감싼 객체(중첩 포함)의 `id_Real`/`id_real`/`idReal` 및 `id_confidence`/`idConfidence` 표기를 지원한다. 완료 여부 검사와 재동기화 시 보정값 복원도 저장된 응답의 `data` 또는 `content`를 따른다.
 
 먼저 적은 범위로 API 응답만 확인한다. 이 실행은 두 외부 API를 실제 호출하지만 DB는 변경하지 않는다. 결과와 오류는 `/data/logs/ssa_backfill_*.jsonl`에 남는다.
 
@@ -230,7 +233,7 @@ SSA_BACKFILL_UNTIL=2026-09-21
 
 ### SSA 실패 원인과 provider별 결과 확인
 
-성공 응답의 `message`도 상세보기에서 표시한다. OCR 성공 메시지는 OCR 결과 카드에, 별도 SSA 시도 성공 메시지는 SSA 결과 카드에 표시한다. 통합 응답의 메시지는 OCR 카드에만 표시하며, 메시지가 비어 있으면 해당 영역을 생략한다.
+`shadow_results`에 저장된 OCR 성공 메시지는 OCR 영역에 표시한다. 별도 SSA 백필 이력의 메시지는 대시보드에 표시하지 않는다.
 
 각 HTTP 시도마다 콘솔과 감사 JSONL에 provider 이름, 응답 수신 여부, HTTP 상태, 인증/추론 단계, 응답의 `success` 또는 `result.code`에 따른 상태, 오류 코드·메시지, provider transaction ID, JSON 키 구조, SSA 값, 소요 시간과 재시도 여부를 기록한다. OCR 데이터 값·이미지·토큰·인증 헤더·응답 원문은 저장하지 않는다. 오류 메시지는 최대 500자로 제한하며 공급자가 개인정보를 메시지에 포함할 수 있으므로 진단 로그도 내부에서 취급한다.
 
@@ -238,9 +241,9 @@ SSA_BACKFILL_UNTIL=2026-09-21
 
 `--apply` 실행에서는 SQLite `ssa_backfill_attempts`에 같은 진단 이력을 누적하며, 성공한 SSA 값과 그 시도 이력을 같은 트랜잭션으로 저장한다. `ssa_backfills`의 미성공 provider는 JSON `null`로 두고 기존 보정 값은 유지한다. `shadow_results.error_details`는 원래 운영 결과이므로 백필 실패로 덮어쓰지 않는다.
 
-대시보드 요청 상세는 OCR 결과와 SSA 결과를 나눈다. OCR 요청 오류는 OCR 결과 카드에, 별도 SSA 추가 요청 오류는 SSA 결과 카드에 표시한다. 두 요청의 오류 코드와 메시지가 같더라도 합치지 않는다. 별도 시도 이력이 없는 `OCR_SSA` 실패는 OCR 결과에만 공통 오류 한 건을 표시하고 SSA에는 판정 불가를 표시한다. 성공 응답 메시지는 유지한다. 요청 구분은 현재 고객사 설정이 아닌 저장된 요청 정보와 별도 시도 이력에 기반하며, 저장되지 않은 최초 OCR 응답은 추정하지 않는다. 미리보기는 OCR 실패·SSA 성공 및 기존 SSA 결과가 있는 상태의 재요청 실패 사례를 제외하지만 실제 저장값은 임의로 변경하지 않는다.
+대시보드 결과·필터는 `shadow_results`만 읽는다. 별도 SSA 시도 이력과 백필 출처는 화면에 포함하지 않는다. OCR 요청 오류와 메시지는 OCR 영역에 표시하며 SSA 값이 있으면 원래 OCR 오류와 관계없이 REAL/FAKE·신뢰도를 표시한다. 값이 없으면 판정 불가다.
 
-SSA 불리언 값이 없고 최신 별도 시도가 실패했거나 알려진 통합 요청이 실패하면 **판정 불가**이며, 필터 **판정 불가 · 요청 실패**에서 확인할 수 있다. 이력 부재만으로 실패를 단정하지 않는다. 기존 REAL/FAKE 값이 있으면 유지하고 추가 요청 오류만 별도로 표시한다. 원문 진단 전체는 브라우저에 포함하지 않는다. 새 이력은 대시보드 데이터 재생성 후 새로고침하면 반영된다. 로컬 예시 데이터는 `shadow_app/dashboard/preview_samples.py`에 있으며 운영 DB나 SQLite에 저장하지 않는다.
+SSA 판정 불일치 필터는 REAL/FAKE 차이뿐 아니라 한쪽만 판정 불가인 경우도 포함한다. 양쪽이 같은 판정이거나 둘 다 판정 불가면 제외한다. 백필 이력은 CLI 보고서와 별도 테이블에서 확인한다.
 
 실패한 한 행만 다시 처리하고, 저장된 진단을 조회하려면:
 
@@ -255,7 +258,7 @@ docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-
 
 ## 10/01 이후 DB 행 누락 이미지 1회성 복구
 
-`shadow_app.backfill_missing_results`는 `data/images`와 `LEGACY_IMAGE_DIR`의 모든 ZIP·`.enc` 파일을 재귀 검색한다. `shadow/{customerId}_{transactionId}_{attemptId}.bin` 이미지에서 요청 식별자를 복원하고, 동일 고객사/transaction/attempt의 원본 결과 행이 없는 요청을 처리한다. 현재 고객사 Shadow ON/OFF는 제한하지 않는다. crop/face 이미지는 별도 OCR 요청으로 중복 처리하지 않는다.
+`shadow_app.backfill_missing_results`는 `data/images`와 `LEGACY_IMAGE_DIR`의 모든 ZIP·`.enc` 파일을 재귀 검색한다. `shadow/{customerId}_{transactionId}_{attemptId}.bin` 이미지에서 요청 식별자를 복원하고, 동일 고객사/transaction/attempt의 원본 결과 행이 없는 요청을 처리한다. 현재 고객사 Shadow ON/OFF는 제한하지 않는다. 이미지 키에 신분증 종류가 없으므로 적용에는 `--document passport_overseas`가 필수다. 실제로 해외 여권만 포함된 고객사/기간 범위를 확인한 뒤 사용한다. crop/face 이미지는 별도 OCR 요청으로 중복 처리하지 않는다.
 
 시작 범위는 **2026-10-01 18:01:00 KST 초과**, 종료 범위(`--until`)는 미포함이다. 요청 원본 시각은 이미지로 복원할 수 없으므로 백업 `*_file_results.csv`·과거 manifest의 `last_modified`(S3 객체 수정 시각)를 `created_at`으로 사용한다. CSV에 시각이 없는 이미지와 식별자를 복원할 수 없는 이미지는 `unresolved_keys`로 출력하고 제외한다. ZIP 날짜나 파일 수정 시각을 요청 시각으로 추정하지 않는다. 미해결 이미지가 있으면 종료 코드 1을 반환하므로 전체 복구 전에 목록을 확인한다.
 
@@ -264,11 +267,31 @@ docker compose exec shadow-dashboard python -m shadow_app.backfill_ssa --report-
 docker compose up -d --build shadow-dashboard
 # 대상 목록만 확인: API 호출 및 DB 쓰기 없음
 docker compose exec shadow-dashboard python -m shadow_app.backfill_missing_results
-# 전체 대상 OCR+SSA 호출 및 로컬 shadow.db 저장
-docker compose exec shadow-dashboard python -m shadow_app.backfill_missing_results --apply
+# 해외 여권으로 확인한 고객사/기간으로 좁힌 뒤 OCR+SSA 호출 및 로컬 저장
+docker compose exec shadow-dashboard python -m shadow_app.backfill_missing_results \
+  --customer-id 123 --until "2026-10-02 00:00:00" --document passport_overseas --apply
 docker compose restart shadow-dashboard
 ```
 
 `--image-dir /data/images --image-dir /legacy-images`로 경로를 명시할 수 있다. `--since`, `--until`, 반복 가능한 `--customer-id`, `--limit`, `--local-db`, `--delay`도 지원한다. eKYC는 기존 `QURAM_SSA_*` 인증/URL, Shadow는 `SHADOW_SSA_*`를 사용하고 두 요청 모두 `ssa_mode=true`로 OCR+SSA를 호출한다. 이 스크립트는 HTTP 자동 재시도를 끄고 provider별 한 번만 호출한다. 성공 응답 전체를 각각 `ekyc_result`/`shadow_result`에 저장하며 한쪽 실패여도 다른 쪽을 처리한다. 평문 이미지는 메모리에서만 복호화한다. 운영 MySQL에는 접속하지 않는다.
 
-복구 행 ID는 `image-backfill:<S3 키 SHA256>`이며 원본 DB ID가 아니다. `image_result_backfill_calls`에 호출 전 `started`, 완료 후 `succeeded`/`failed`를 저장한다. 재실행 시 기존 호출은 모두 건너뛰고 아직 호출하지 않은 provider만 처리한다. 중단 후 `started`가 남으면 실제 전송 여부를 확정할 수 없으므로 자동 재호출하지 않는다. 실패·중단 이력 또는 미해결 이미지가 있으면 종료 코드 1이다. 이미지 읽기·복호화 실패는 호출 이력을 만들지 않아 이미지 보정 후 재실행할 수 있다. 향후 원본 DB에 같은 요청이 뒤늦게 생기면 원본 ID와 복구 ID가 다르므로 별도 중복 정리가 필요하다.
+복구 행 ID는 `image-backfill:<S3 키 SHA256>`이며 원본 DB ID가 아니다. 저장된 OCR_SSA는 복구 호출의 작업이며 원래 작업을 나타내지 않는다. 대시보드에서는 이미지 복구 출처를 표시하고 원본 지표에서 제외한다. `image_result_backfill_calls`에 호출 전 `started`, 완료 후 `succeeded`/`failed`를 저장한다. 재실행 시 기존 호출은 모두 건너뛰고 아직 호출하지 않은 provider만 처리한다. 중단 후 `started`가 남으면 실제 전송 여부를 확정할 수 없으므로 자동 재호출하지 않는다. 실패·중단 이력 또는 미해결 이미지가 있으면 종료 코드 1이다. 이미지 읽기·복호화 실패는 호출 이력을 만들지 않아 이미지 보정 후 재실행할 수 있다. 향후 원본 DB에 같은 요청이 뒤늦게 생기면 원본 ID와 복구 ID가 다르므로 별도 중복 정리가 필요하다.
+
+## 합성 데이터 로컬 미리보기
+
+```bash
+.venv/bin/python -m shadow_app.dashboard.preview --port 8766
+```
+
+`http://127.0.0.1:8766`에서 주민등록증/운전면허증을 묶은 다섯 요청 그룹과 OCR/SSA/동시 선택, eKYC 인식 불가·오류·종류 미상·백필 사례를 확인한다. `.env`, 운영 DB, S3, 외부 OCR API를 사용하지 않는다. 상세한 집계 기준은 [대시보드 README](shadow_app/dashboard/README.md)를 따른다.
+
+
+### 특정 행 Shadow OCR 재요청
+
+`shadow_app.backfill_shadow_ocr`는 명시한 SQLite 행의 연결 이미지로 Shadow를 재요청한다. 기본 실행은 대상 확인만 한다. `--apply`는 먼저 SQLite 백업 파일을 만들고, 성공 응답에 여권 OCR 필드가 있을 때만 기존 `shadow_result`의 빈 OCR 필드를 채운다. SSA·이름·eKYC 결과는 유지하며 복구된 행의 `SHADOW_PROVIDER` 오류만 제거하고 응답시간을 갱신한다. 요청 중 결과나 요청 식별자가 바뀌면 저장하지 않는다. 별도 테이블은 생성하지 않는다.
+
+```bash
+docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_ocr --row-id 2037
+# 검토 후 실제 적용
+docker compose exec shadow-dashboard python -m shadow_app.backfill_shadow_ocr --row-id 2037 --apply
+```

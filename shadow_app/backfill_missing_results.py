@@ -165,11 +165,15 @@ def main():
     parser.add_argument('--customer-id', action='append', default=[])
     parser.add_argument('--limit', type=int)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--document', choices=['passport_overseas'],
+                        help='assert the selected image batch contains only overseas passports')
     parser.add_argument('--delay', type=float, default=0.2)
     parser.add_argument('--max-image-mib', type=int, default=20)
     args = parser.parse_args()
     if (args.limit is not None and args.limit < 1) or not 0 <= args.delay < float('inf') or args.max_image_mib < 1:
         parser.error('Invalid limit/delay/image size')
+    if args.apply and args.document != 'passport_overseas':
+        parser.error('--apply requires --document passport_overseas and a verified overseas-passport batch')
     load_dotenv(args.env_file, override=False, interpolate=False)
     data = Path(os.environ.get('APP_DATA_DIR', os.environ.get('DATA_DIR', './data')))
     path = Path(args.local_db or os.environ.get('LOCAL_DB_PATH', data / 'shadow.db'))

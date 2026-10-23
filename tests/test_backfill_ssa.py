@@ -25,6 +25,11 @@ from shadow_app.database.store import LocalStore
 
 
 class SsaBackfillTest(unittest.TestCase):
+    def setUp(self):
+        legacy = patch.dict("os.environ", {"SHADOW_BACKFILL_LEGACY_UNTIL": "2026-09-24"})
+        legacy.start()
+        self.addCleanup(legacy.stop)
+
     def provider(self):
         return ProviderSettings("test", "https://test.example/ocr", "image", {},
                                 {"ssa_mode": "true"}, 30, 2, "synthetic-token", None)
@@ -93,7 +98,7 @@ class SsaBackfillTest(unittest.TestCase):
             path = Path(directory) / "shadow.db"
             store = LocalStore(path)
             row = dict(id="19", transaction_id="tx", attempt_id="attempt", customer_id="332",
-                       created_at="2026-09-01", ekyc_result='{"data":{"passport_no":"P1"}}',
+                       created_at="2026-09-01", requested_operations="OCR_SSA", ekyc_result='{"data":{"passport_no":"P1"}}',
                        shadow_result="{}", local_image_path="/image.enc")
             store.upsert_results([row])
             audit = io.StringIO()
@@ -118,11 +123,10 @@ class SsaBackfillTest(unittest.TestCase):
             store.upsert_results([row])
             refreshed = store.list_results()[0]
             from shadow_app.dashboard.generator import records_from_rows
-            summary = records_from_rows([refreshed])[0]["ssaBackfill"]
-            self.assertEqual(summary["quram"]["code"], "O003")
-            self.assertEqual(summary["quram"]["status"], "failed")
-            self.assertEqual(summary["shadow"]["status"], "succeeded")
-            self.assertNotIn("request", summary["quram"])
+            record = records_from_rows([refreshed])[0]
+            self.assertNotIn("ssaBackfill", record)
+            self.assertNotIn("ssaSources", record)
+            self.assertNotIn("ssa_backfill", refreshed)
             self.assertEqual(row["ekyc_result"], refreshed["ekyc_result"])
             self.assertTrue(has_ssa_fields(refreshed["shadow_result"]))
             # Resume leaves both the failed provider and prior Shadow value alone.
@@ -186,7 +190,7 @@ class SsaBackfillTest(unittest.TestCase):
 
     def test_dry_run_records_diagnostics_without_sqlite_changes(self):
         row = dict(id="19", customer_id="332", transaction_id="tx", attempt_id="a",
-                   local_image_path="/x", ekyc_result="{}", shadow_result="{}")
+                   local_image_path="/x", created_at="2026-09-01", requested_operations="OCR_SSA", ekyc_result="{}", shadow_result="{}")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "must-not-exist.db"
             with patch("urllib.request.urlopen", side_effect=[self.http_error(), self.http_error()]):

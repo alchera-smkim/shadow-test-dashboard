@@ -47,7 +47,7 @@ class ShadowNameBackfillTest(unittest.TestCase):
         return {"id": row_id, "transaction_id": f"tx-{row_id}", "attempt_id": "a",
                 "s3_image_url": f"shadow/1_tx-{row_id}_a.jpg", "customer_id": "1",
                 "created_at": "2026-09-23 10:00:00", "requested_operations": "OCR_SSA",
-                "ekyc_result": '{"success":true,"data":{"userName":"EKYC ORIGINAL"}}',
+                "ekyc_result": '{"success":true,"data":{"userName":"EKYC ORIGINAL","idType":"4"}}',
                 "shadow_result": json.dumps(result if result is not None else modern()),
                 "error_details": "original error details", "shadow_provider_elapsed_ms": 123,
                 "local_image_path": str(self.image), **fields}
@@ -119,7 +119,7 @@ class ShadowNameBackfillTest(unittest.TestCase):
             provider = shadow_provider()
         self.assertIsInstance(provider, ShadowNameProvider)
         self.assertIsNone(provider.token_provider)
-        self.assertEqual({"ssa_mode": True, "extract_face": False}, provider.form)
+        self.assertEqual({"ssa_mode": False, "extract_face": False}, provider.form)
         events = []
         payload = {"result": {"code": "G0001"}, "content": {"user_name_eng": "SECRET NAME"}}
         with patch("urllib.request.urlopen", return_value=self.http_response(payload)) as http:
@@ -127,7 +127,7 @@ class ShadowNameBackfillTest(unittest.TestCase):
         self.assertEqual({"user_name_eng": "SECRET NAME"}, names)
         self.assertEqual("https://shadow.example/ocr", http.call_args.args[0].full_url)
         parts = events[0]["request"]["parts"]
-        self.assertEqual("true", next(p["value"] for p in parts if p["name"] == "ssa_mode"))
+        self.assertEqual("false", next(p["value"] for p in parts if p["name"] == "ssa_mode"))
         self.assertNotIn("SECRET NAME", json.dumps(events))
         self.assertNotIn("ssa", events[0])
 

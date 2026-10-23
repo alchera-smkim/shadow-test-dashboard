@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from shadow_app.database.store import LocalStore
+from shadow_app.contracts import DOCUMENTS
 
 
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_]+$")
@@ -195,6 +196,13 @@ def sync_once(store: LocalStore, settings: SourceSettings) -> int:
                 cursor.execute("SET time_zone=%s", (settings.time_zone,))
                 cursor.execute("SELECT NOW(6) AS sync_until")
                 until = cursor.fetchone()["sync_until"]
+                # Older Shadow schemas contain neither request discriminator.
+                # Select optional metadata only when the source actually stores it.
+                projections = []
+                for column in ("document_type", "request_path"):
+                    cursor.execute(f"SHOW COLUMNS FROM `{settings.results_table}` LIKE %s", (column,))
+                    found = cursor.fetchone()
+                    projections.append(f"r.{column}" if found and found.get("Field") == column else f"NULL AS {column}")
                 last_created = since
                 last_id = ""
                 while True:
@@ -203,7 +211,7 @@ def sync_once(store: LocalStore, settings: SourceSettings) -> int:
                                r.attempt_id,r.customer_id,r.requested_operations,
                                r.shadow_result,r.error_details,r.created_at,
                                r.ekyc_provider_elapsed_ms,r.shadow_provider_elapsed_ms,
-                               c.name AS customer_name
+                               c.name AS customer_name, {', '.join(projections)}
                         FROM `{settings.results_table}` r
                         LEFT JOIN `{settings.customers_table}` c ON c.id=r.customer_id
                         WHERE r.created_at >= %s AND r.created_at < %s
@@ -227,7 +235,8 @@ def sync_once(store: LocalStore, settings: SourceSettings) -> int:
                         break
                 cursor.execute(f"""
                     SELECT c.id AS customer_id, c.name AS customer_name,
-                           COALESCE(sc.enabled, 0) AS enabled, sc.updated_at
+                           COALESCE(sc.enabled, 0) AS enabled, sc.updated_at,
+                           {', '.join('sc.' + column for column in DOCUMENTS)}
                     FROM `{settings.customers_table}` c
                     LEFT JOIN `{settings.config_table}` sc ON sc.customer_id = c.id
                     ORDER BY c.id

@@ -31,6 +31,7 @@ from typing import Any, Mapping, Callable
 from dotenv import load_dotenv
 
 from shadow_app.database.store import LocalStore
+from shadow_app.contracts import operation, overseas_backfill_allowed
 from shadow_app.images.decrypt import decrypt_image
 from shadow_app.responses import (
     RESPONSE_WRAPPERS,
@@ -510,7 +511,7 @@ def provider_skip_reason(row: Mapping[str, Any], name: str, history: Mapping) ->
     if previous == "failed":
         return "skipped_failed"
     # A failed combined OCR/SSA request is already an SSA failure.
-    if previous is None and row.get("requested_operations") == "OCR_SSA":
+    if previous is None and operation(row.get("requested_operations")) in ("SSA", "OCR_SSA"):
         try:
             if response_state(parse_result(row[column])) == "failure":
                 return "skipped_failed"
@@ -559,6 +560,8 @@ def load_candidates(
         history = latest_attempt_statuses(connection) if not force else {}
     finally:
         connection.close()
+    rows = [row for row in rows if overseas_backfill_allowed(
+        row, "ssa", os.environ.get("SHADOW_BACKFILL_LEGACY_UNTIL", ""))]
     candidates = rows if force else [
         row for row in rows
         if any(provider_skip_reason(row, name, history) is None for name in ("quram", "shadow"))
@@ -641,6 +644,8 @@ def process_providers(
     row: dict, image: bytes, providers: Mapping[str, ProviderSettings],
     local_db: Path, audit, run_id: str, apply: bool, force: bool,
 ) -> dict[str, str]:
+    if not overseas_backfill_allowed(row, "ssa", os.environ.get("SHADOW_BACKFILL_LEGACY_UNTIL", "")):
+        return {name: "skipped_scope" for name in providers}
     statuses = {}
     history = {}
     if not force and local_db.is_file():

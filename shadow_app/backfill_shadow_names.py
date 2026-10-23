@@ -12,6 +12,7 @@ import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from shadow_app.backfill_ssa import (
     read_encrypted_locator,
 )
 from shadow_app.database.store import LocalStore
+from shadow_app.contracts import overseas_backfill_allowed
 from shadow_app.images.decrypt import decrypt_image
 from shadow_app.responses import fill_missing_names, response_names, response_state
 
@@ -56,7 +58,8 @@ class ShadowNameProvider(ProviderSettings):
 
 
 def shadow_provider() -> ShadowNameProvider:
-    return ShadowNameProvider.from_env("SHADOW_SSA", "Shadow OCR name backfill")
+    provider = ShadowNameProvider.from_env("SHADOW_SSA", "Shadow OCR name backfill")
+    return replace(provider, form={**provider.form, "ssa_mode": False})
 
 
 def load_candidates(
@@ -83,10 +86,11 @@ def load_candidates(
         candidates = []
         for row in connection.execute(
             "SELECT id,transaction_id,attempt_id,s3_image_url,customer_id,created_at,"
-            "requested_operations,shadow_result,local_image_path FROM shadow_results WHERE "
+            "requested_operations,ekyc_result,shadow_result,local_image_path FROM shadow_results WHERE "
             + " AND ".join(filters) + " ORDER BY created_at,id", parameters,
         ):
-            if missing_shadow_name(row["shadow_result"]):
+            if (overseas_backfill_allowed(dict(row), "name", os.environ.get("SHADOW_BACKFILL_LEGACY_UNTIL", ""))
+                    and missing_shadow_name(row["shadow_result"])):
                 candidates.append(dict(row))
                 if limit is not None and len(candidates) >= limit:
                     break
@@ -108,10 +112,12 @@ def save_names(store: LocalStore, row: dict, names: dict[str, str]) -> bool:
     try:
         connection.execute("BEGIN IMMEDIATE")
         current = connection.execute(
-            "SELECT transaction_id,attempt_id,s3_image_url,shadow_result "
+            "SELECT transaction_id,attempt_id,s3_image_url,shadow_result,ekyc_result,requested_operations,created_at "
             "FROM shadow_results WHERE id=?", (row["id"],),
         ).fetchone()
         if current is None or any(current[key] != row[key] for key in IDENTITY_FIELDS):
+            return False
+        if not overseas_backfill_allowed(dict(current), "name", os.environ.get("SHADOW_BACKFILL_LEGACY_UNTIL", "")):
             return False
         if not missing_shadow_name(current["shadow_result"]):
             return False

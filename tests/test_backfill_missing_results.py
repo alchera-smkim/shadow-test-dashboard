@@ -10,6 +10,16 @@ from shadow_app.database.store import LocalStore
 
 
 class MissingBackfillTests(unittest.TestCase):
+    def test_apply_requires_verified_document_before_loading_credentials(self):
+        from shadow_app.backfill_missing_results import main
+        with patch('sys.argv', ['backfill_missing_results', '--apply']), \
+                patch('shadow_app.backfill_missing_results.load_dotenv') as load, \
+                patch('sys.stderr'):
+            with self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(2, failure.exception.code)
+            load.assert_not_called()
+
     def test_frozen_provider_settings_are_copied(self):
         from shadow_app.backfill_missing_results import build_provider, FullResultProvider
         with patch.dict('os.environ', {

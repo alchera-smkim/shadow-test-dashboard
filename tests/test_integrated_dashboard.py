@@ -31,6 +31,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             "ekyc_provider_elapsed_ms": 10,
             "shadow_provider_elapsed_ms": 12,
             "customer_name": "테스트 고객사",
+            "request_path": "/api/ocr/passport-overseas",
         }
 
     def test_refresh_runs_image_backup_then_database_sync_then_reconcile(self):
@@ -113,7 +114,11 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertNotIn("DB 동기화", html)
             self.assertNotIn("S3 이미지 백업", html)
             self.assertIn("refreshSystemStatus", html)
-            self.assertIn("고객사별 Shadow Test 사용 여부", html)
+            self.assertIn("고객사별 Shadow Test 설정", html)
+            self.assertIn('<th>주민등록증/운전면허증</th>', html)
+            self.assertIn('<th>국내여권</th><th>해외여권</th>', html)
+            self.assertNotIn('<th>사용 여부</th>', html)
+            self.assertNotIn('<th>운전면허증</th>', html)
             self.assertIn('id="outcomeFilter"', html)
             self.assertIn('id="ocrFieldFilter"', html)
             self.assertIn('id="ssaFilter"', html)
@@ -122,6 +127,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertIn('<option value="ekyc_only">eKYC만 성공</option>', html)
             self.assertIn('<option value="both_failure">eKYC · Shadow 모두 실패</option>', html)
             self.assertIn('<option value="passport_no">여권번호</option>', html)
+            self.assertIn('<option value="id_type">ID type</option>', html)
             self.assertIn('<option value="mismatch">판정 불일치 전체</option>', html)
             self.assertIn("function caseMatches(r)", html)
             self.assertIn('id="caseSort"', html)
@@ -133,6 +139,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertNotIn("요청 실패는 FAKE 판정이 아닙니다", html)
             self.assertIn("신뢰도", html)
             self.assertNotIn("SSA 판정 비교", html)
+            self.assertNotIn("실행 작업별 응답시간", html)
             self.assertNotIn('id="ssa"', html)
             self.assertIn('aria-label="목록 표시 설정"', html)
             self.assertIn(".cases tbody{display:block;max-height:380px;overflow-y:auto", html)
@@ -153,19 +160,25 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertIn('시작 날짜는 종료 날짜보다 늦을 수 없습니다.', html)
             self.assertIn('type="date" id="dateTo"', html)
             self.assertNotIn('id="operation"', html)
+            self.assertIn('id="documentFilter"', html)
+            self.assertIn('<th>신분증</th>', html)
+            self.assertNotIn('id="configSyncTime"', html)
+            self.assertNotIn("전체 OFF · 선택 보존", html)
+            self.assertNotIn("<th>전체 실행</th>", html)
+            self.assertNotIn("<th>신분증 / 작업</th>", html)
             self.assertIn('id="fieldStatsDialog"', html)
             self.assertNotIn("이미지 저장 경로", html)
             self.assertIn('<img src="/api/images/', html)
             self.assertIn(".status.warn", html)
             self.assertIn("const outcomeClass", html)
             self.assertNotIn('"label":"문서 유형"', html)
-            self.assertIn("8개 OCR 필드 비교 가능 건 기준", html)
+            self.assertIn("OCR 비교 가능 건 기준", html)
             self.assertIn('<th class="center">양쪽 값 존재 건수</th><th class="center">완전 일치 건수</th>', html)
             self.assertIn("eKYC · Shadow 모두 성공", html)
             self.assertIn("eKYC · Shadow 모두 실패", html)
             self.assertNotIn("Shadow configuration", html)
             self.assertNotIn('id="configCount"', html)
-            self.assertIn("r.ekycState!=='success'&&r.shadowState==='success'", html)
+            self.assertIn("r.ekycState==='failure'&&r.shadowState==='success'", html)
             self.assertNotIn("요청 식별값", html)
             self.assertIn('table class="detail-fields"', html)
             self.assertIn(".detail-fields{table-layout:fixed", html)
@@ -183,7 +196,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertIn('id="detailTitle">요청 상세</h2>', html)
             self.assertIn("<h2>OCR 결과</h2>", html)
             self.assertNotIn("성공 여부·OCR 필드 불일치만", html)
-            self.assertIn("attempt_id (OCR 요청 시도별 ID)", html)
+            self.assertIn("attempt_id (요청 시도별 ID)", html)
             self.assertIn("<small>transaction_id</small>", html)
             self.assertIn("#detailDialog .dialog-head{align-items:center", html)
             self.assertIn("#detailDialog .dialog-head .close-btn{height:34px", html)
@@ -518,6 +531,7 @@ class IntegratedDashboardTest(unittest.TestCase):
     def test_source_rows_are_persisted_and_cursor_advances(self):
         source_row = self.sample()
         source_row["created_at"] = datetime(2026, 9, 14, 10, 0, 0)
+        self_outer = self
 
         class Cursor:
             def __init__(self):
@@ -531,14 +545,22 @@ class IntegratedDashboardTest(unittest.TestCase):
 
             def execute(self, sql, params=None):
                 self.sql = sql
+                self.params = params
 
             def fetchone(self):
+                if "SHOW COLUMNS" in self.sql:
+                    return {"Field": "request_path"} if self.params == ("request_path",) else None
                 return {"sync_until": datetime(2026, 9, 14, 11, 0, 0)}
 
             def fetchall(self):
                 if "LEFT JOIN `ocr_ssa_shadow_configs`" in self.sql:
+                    for column in ("idcard", "driver_license", "passport", "passport_overseas", "alien", "alien_back"):
+                        self_outer.assertIn("sc." + column, self.sql)
                     return [{"customer_id": 314, "customer_name": "테스트 고객사",
-                             "enabled": 1, "updated_at": datetime(2026, 9, 14, 9, 0)}]
+                             "enabled": 1, "idcard": 0, "passport_overseas": 2, "alien_back": 0,
+                             "updated_at": datetime(2026, 9, 14, 9, 0)}]
+                self_outer.assertIn("r.request_path", self.sql)
+                self_outer.assertIn("NULL AS document_type", self.sql)
                 return [source_row]
 
         class Connection:
@@ -562,8 +584,12 @@ class IntegratedDashboardTest(unittest.TestCase):
             with patch.dict("sys.modules", {"pymysql": pymysql, "pymysql.cursors": cursors}):
                 self.assertEqual(1, sync_once(store, settings))
             self.assertEqual(1, store.count_results())
+            self.assertEqual("/api/ocr/passport-overseas", store.list_results()[0]["request_path"])
+            self.assertEqual("passport_overseas", records_from_rows(store.list_results())[0]["document"])
             self.assertEqual("2026-09-14 10:00:00", store.get_state("source_last_created_at"))
             self.assertEqual(1, store.list_configs()[0]["enabled"])
+            self.assertEqual(0, store.list_configs()[0]["idcard"])
+            self.assertEqual(2, store.list_configs()[0]["passport_overseas"])
 
 
 if __name__ == "__main__":
