@@ -199,7 +199,7 @@ def sync_once(store: LocalStore, settings: SourceSettings) -> int:
                 # Older Shadow schemas contain neither request discriminator.
                 # Select optional metadata only when the source actually stores it.
                 projections = []
-                for column in ("document_type", "request_path"):
+                for column in ("document_type", "request_path", "request_options", "provider_calls"):
                     cursor.execute(f"SHOW COLUMNS FROM `{settings.results_table}` LIKE %s", (column,))
                     found = cursor.fetchone()
                     projections.append(f"r.{column}" if found and found.get("Field") == column else f"NULL AS {column}")

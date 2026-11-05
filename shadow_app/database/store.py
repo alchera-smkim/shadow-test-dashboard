@@ -16,7 +16,7 @@ RESULT_COLUMNS = (
     "id", "transaction_id", "s3_image_url", "ekyc_result", "attempt_id",
     "customer_id", "requested_operations", "shadow_result", "error_details",
     "created_at", "ekyc_provider_elapsed_ms", "shadow_provider_elapsed_ms",
-    "customer_name", "document_type", "request_path",
+    "customer_name", "document_type", "request_path", "request_options", "provider_calls",
 )
 
 
@@ -114,7 +114,7 @@ class LocalStore:
                 if column not in config_columns:
                     db.execute(f"ALTER TABLE shadow_configs ADD COLUMN {column} INTEGER")
             result_columns = {row[1] for row in db.execute("PRAGMA table_info(shadow_results)")}
-            for column in ("document_type", "request_path"):
+            for column in ("document_type", "request_path", "request_options", "provider_calls"):
                 if column not in result_columns:
                     db.execute(f"ALTER TABLE shadow_results ADD COLUMN {column} TEXT")
             if "local_image_path" not in result_columns:
@@ -152,7 +152,7 @@ class LocalStore:
             db.execute("BEGIN IMMEDIATE")
             for item in values:
                 existing = db.execute(
-                    "SELECT ekyc_result,shadow_result,request_path FROM shadow_results WHERE id=? AND transaction_id IS ? AND attempt_id IS ?",
+                    "SELECT ekyc_result,shadow_result,request_path,request_options,provider_calls FROM shadow_results WHERE id=? AND transaction_id IS ? AND attempt_id IS ?",
                     (item[0], item[RESULT_COLUMNS.index("transaction_id")], item[RESULT_COLUMNS.index("attempt_id")]),
                 ).fetchone()
                 if existing is not None:
@@ -161,6 +161,10 @@ class LocalStore:
                     path_index = RESULT_COLUMNS.index("request_path")
                     if not (item[path_index] or "").strip():
                         item[path_index] = existing["request_path"]
+                    for column in ("request_options", "provider_calls"):
+                        index = RESULT_COLUMNS.index(column)
+                        if item[index] in (None, "", "null"):
+                            item[index] = existing[column]
                     for column, previous in zip(("ekyc_result", "shadow_result"), existing):
                         index = RESULT_COLUMNS.index(column)
                         try:

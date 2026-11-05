@@ -19,9 +19,26 @@ REQUEST_DOCUMENT_LABELS = {
     "passport": "국내여권", "passport_overseas": "해외여권",
     "alien": "외국인등록증 앞면", "alien_back": "외국인등록증 뒷면",
 }
+REQUEST_OPTION_KEYS = (
+    "driver_type", "serial_mode", "ssa_mode", "mask_mode", "secret_mode",
+    "is_server_masking", "allow_foreign_passport_expiry_date_validation",
+)
 ID_TYPES = dict(zip(("1", "2", "3", "4", "5"), DOCUMENTS))
 OPERATIONS = {"0": "OCR", "1": "SSA", "2": "OCR_SSA",
               "OCR": "OCR", "SSA": "SSA", "OCR_SSA": "OCR_SSA"}
+
+
+def request_options(value) -> dict | None:
+    """Keep missing legacy metadata distinct from a recorded empty option map."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    options = {key: value[key] for key in REQUEST_OPTION_KEYS if key in value}
+    return options if all(isinstance(v, bool) for v in options.values()) else None
 
 
 def operation(value) -> str:

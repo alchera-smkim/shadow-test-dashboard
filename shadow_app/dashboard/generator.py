@@ -10,6 +10,7 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -22,7 +23,7 @@ from shadow_app.responses import (
     response_message,
     response_state,
 )
-from shadow_app.contracts import REQUEST_DOCUMENT_LABELS, request_document, operation
+from shadow_app.contracts import REQUEST_DOCUMENT_LABELS, request_document, request_options, operation
 
 
 COLUMNS = (
@@ -190,6 +191,41 @@ def backfill_summary(events) -> dict:
     return result
 
 
+def provider_calls(value) -> list[dict]:
+    """Expose only call metadata recorded by KYC, never infer historical calls."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if not isinstance(value, list):
+        return []
+    calls = []
+    for entry in value:
+        if not isinstance(entry, dict) or entry.get("phase") not in ("ORIGINAL", "BASELINE_SSA", "SHADOW"):
+            continue
+        endpoint = None
+        try:
+            uri = urlsplit(entry.get("endpoint") or "")
+            if uri.scheme in ("http", "https") and uri.hostname:
+                host = f"[{uri.hostname}]" if ":" in uri.hostname else uri.hostname
+                endpoint = urlunsplit((uri.scheme, host + (f":{uri.port}" if uri.port else ""), uri.path, "", ""))
+        except (TypeError, ValueError, AttributeError):
+            pass
+        http = as_int(entry.get("httpStatus", entry.get("http_status")))
+        calls.append({
+            "phase": entry["phase"], "provider": str(entry.get("provider") or "UNKNOWN")[:100],
+            "endpoint": endpoint,
+            "invoked": entry.get("invoked") if isinstance(entry.get("invoked"), bool) else None,
+            "success": entry.get("success") if isinstance(entry.get("success"), bool) else None,
+            "httpStatus": http if http is not None and 100 <= http <= 599 else None,
+            "failureType": str(entry.get("failureType", entry.get("failure_type")) or "")[:200],
+            "elapsedMs": as_int(entry.get("elapsedMs", entry.get("elapsed_ms"))),
+            "skipReason": str(entry.get("skipReason", entry.get("skip_reason")) or "")[:200],
+        })
+    return calls
+
+
 def records_from_rows(rows) -> list[dict]:
     records: list[dict] = []
     for source in rows:
@@ -200,6 +236,12 @@ def records_from_rows(rows) -> list[dict]:
         ekyc_data = response_data(ekyc)
         shadow_data = response_data(shadow)
         selected_operation = operation(row["requested_operations"])
+        options = request_options(source.get("request_options"))
+        calls = provider_calls(source.get("provider_calls"))
+        reference = next((c for c in calls if c["phase"] == "BASELINE_SSA" and c["invoked"] is True), None)
+        if reference is None:
+            reference = next((c for c in calls if c["phase"] == "ORIGINAL" and c["invoked"] is True), None)
+        shadow_call = next((c for c in calls if c["phase"] == "SHADOW" and c["invoked"] is True), None)
         doc, doc_source = request_document(source)
         field_keys = list(FIELD_PROFILES.get(doc, PASSPORT_FIELDS))
         if doc == "idcard_driver":
@@ -298,6 +340,10 @@ def records_from_rows(rows) -> list[dict]:
             "ocrSelected": ocr_selected, "ssaSelected": ssa_selected,
             "document": doc, "documentLabel": REQUEST_DOCUMENT_LABELS.get(doc, "—"),
             "requestPath": as_text(source.get("request_path")).strip().split("?", 1)[0],
+            "requestOptions": options, "providerCalls": calls,
+            "referencePhase": reference["phase"] if reference else None,
+            "ekycProvider": reference["provider"] if reference else None,
+            "shadowProvider": shadow_call["provider"] if shadow_call else None,
             "documentSource": doc_source, "fieldKeys": field_keys,
             "failureDetails": failures,
             "created": created,

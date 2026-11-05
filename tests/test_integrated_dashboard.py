@@ -561,6 +561,8 @@ class IntegratedDashboardTest(unittest.TestCase):
                              "updated_at": datetime(2026, 9, 14, 9, 0)}]
                 self_outer.assertIn("r.request_path", self.sql)
                 self_outer.assertIn("NULL AS document_type", self.sql)
+                self_outer.assertIn("NULL AS request_options", self.sql)
+                self_outer.assertIn("NULL AS provider_calls", self.sql)
                 return [source_row]
 
         class Connection:

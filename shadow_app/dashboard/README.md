@@ -14,7 +14,7 @@ requested_operations, shadow_result, error_details, created_at,
 ekyc_provider_elapsed_ms, shadow_provider_elapsed_ms
 ```
 
-마지막에 선택적 `customer_name` 컬럼을 추가할 수 있다. 헤더가 있는 CSV는 요청 endpoint를 저장한 `request_path`도 지원한다. 신분증 종류는 이 경로만으로 구분하며 `document_type`이나 OCR `id_type`은 분류에 사용하지 않는다. 고객사명이 있으면 필터와 비교 표에서 `customer_id - customer_name` 형식으로 표시한다. 요청 경로 컬럼이 추가된 Root DB에서는 다음처럼 고객사 테이블을 연결해 추출한다.
+마지막에 선택적 `customer_name` 컬럼을 추가할 수 있다. 헤더가 있는 CSV는 `request_path`, `request_options`, `provider_calls`도 지원한다. 신분증 종류는 이 경로만으로 구분하며 `document_type`이나 OCR `id_type`은 분류에 사용하지 않는다. 고객사명이 있으면 필터와 비교 표에서 `customer_id - customer_name` 형식으로 표시한다. 요청 경로 컬럼이 추가된 Root DB에서는 다음처럼 고객사 테이블을 연결해 추출한다.
 
 ```sql
 SELECT
@@ -31,6 +31,8 @@ SELECT
     r.ekyc_provider_elapsed_ms,
     r.shadow_provider_elapsed_ms,
     r.request_path,
+    r.request_options,
+    r.provider_calls,
     c.name AS customer_name
 FROM ocr_ssa_shadow_results r
 LEFT JOIN customers c ON c.id = r.customer_id
@@ -79,6 +81,7 @@ SQLite 파일, 이미지 ZIP, 다운로드 인덱스와 로그는 모두 `/data`
 - SSA 필터의 eKYC만 REAL/Shadow만 REAL은 반대쪽이 FAKE 또는 판정 불가인 행을 포함하고 둘 다 REAL은 제외한다. 판정 불일치 전체는 REAL/FAKE/판정 불가 중 양쪽 결과가 다른 행을 포함한다.
 - 요청 오류 기록은 성공·실패 표시에 반영하며, OCR+SSA 통합 요청의 오류 코드·메시지는 OCR 영역에 표시한다. 별도 SSA 백필 이력의 메시지는 표시하지 않는다. 요청 실패 영역은 `shadow_raw_body` 원문을 우선 표시한다. JSON 오류 응답은 정의된 오류 코드·detail/message를 표시하고 HTTP 상태는 생략한다. 응답 정보가 없으면 `오류 코드 없음 · 예외 종류`로 표시하며 stage는 생략한다. 두 출처를 동시에 표시하지 않는다. SSA 아래 별도 수집 오류 섹션은 제공하지 않는다.
 - SSA 백필 성공 응답의 OCR 필드는 기존 빈 필드만 같은 결과 JSON에 채운다. 같은 transaction/attempt의 재동기화 시 원본에서 누락된 OCR 필드는 로컬 값을 유지한다. 별도 OCR 백필 테이블은 생성하지 않는다.
+- V11의 `request_options`, `provider_calls`가 원격 DB에 있으면 함께 동기화하며 없으면 NULL로 읽는다. 로컬 SQLite는 두 TEXT 컬럼을 자동 추가한다. 같은 id/transaction/attempt의 기존 메타데이터는 원본 미수집 시 유지하고, 명시적인 `{}`·`[]`는 원본으로 갱신한다. 기존 동기화 범위 밖 행을 다시 읽어야 할 경우 해당 기간을 재동기화해야 한다.
 - 과거 수집 경로를 확인해 로컬 DB의 `request_path`를 보정한 경우, 같은 id/transaction/attempt의 재동기화에서 원본 경로가 비어 있어도 저장된 경로를 유지한다. 원본에 경로가 있으면 그 값을 우선하며, 다른 요청의 경로를 이어받지는 않는다. 경로가 없는 신규 요청을 해외여권으로 자동 분류하지 않는다.
 
 ## 백업된 암호화 이미지 보기와 다운로드
