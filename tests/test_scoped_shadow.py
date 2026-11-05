@@ -292,6 +292,10 @@ showConfigs({configs:[{customer_id:'1',enabled:1,idcard:null,driver_license:2}]}
 showConfigs({configs:[{customer_id:'1',enabled:1,idcard:2,driver_license:0}]});assert.ok(configCells()[1].includes('status good'));assert.ok(configCells()[1].includes('OCR + SSA'));
 showConfigs({configs:[]});assert.ok($('configRows').innerHTML.includes('colspan="8"'));
 change('documentFilter','idcard');assert.equal(ids().length,12);assert.ok(!$('ocrFieldFilter').innerHTML.includes('driver_no'));
+openDetail('13');assert.ok($('detailBody').innerHTML.includes('provider-useb'));assert.ok($('detailBody').innerHTML.includes('provider-ocr-trust'));assert.ok($('detailBody').innerHTML.includes('OCR Trust'));
+assert.ok(!$('detailBody').innerHTML.includes('공급자 호출'));assert.ok(!$('detailBody').innerHTML.includes('원래 요청 옵션'));assert.ok(!$('detailBody').innerHTML.includes('provider-call-grid'));
+openDetail('70');assert.ok($('detailBody').innerHTML.includes('비교용 SSA 요청 실패'));assert.ok($('detailBody').innerHTML.includes('provider-useb'));assert.ok($('detailBody').innerHTML.includes('provider-ocr-trust'));
+assert.ok(providerName('<script>bad</script>').includes('&lt;script&gt;'));assert.ok(providerName('<script>bad</script>').includes('provider-unknown'));
 change('documentFilter','');
 change('customer','no-such-customer');assert.equal(ids().length,0);change('customer','');
 const backfill=DATA.find(r=>r.id==='65');openDetail('65');assert.ok(!$('detailBody').innerHTML.includes('과거 백필'));assert.ok(!$('detailBody').innerHTML.includes('수집 통계에서 제외'));assert.ok(ssaCell(backfill).includes('FAKE'));

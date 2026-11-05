@@ -24,7 +24,7 @@ S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
 
 신분증 필터·목록·상세는 저장된 요청 경로와 옵션으로 구분한다. `/api/ocr/idcard-driver`의 `request_options`가 JSON 객체이면 `driver_type=true`와 `false` 모두 운전면허증, 키 미포함은 주민등록증이다. 옵션 미수집·잘못된 옵션으로 둘을 구분할 수 없으면 신분증 이름을 빈칸으로 표시하며 별도 필터는 제공하지 않는다. OCR `id_type`, `document_type` 또는 현재 고객사 설정으로 과거 신분증을 추정하지 않는다. 경로가 없는 행은 전체 목록에 —로 남기고 개별 신분증 필터에서 제외한다.
 
-KYC V11의 `request_options`, `provider_calls`도 SQLite에 저장한다. 원격 컬럼이 없는 구버전은 NULL로 읽고 로컬 컬럼은 자동 추가한다. 같은 id/transaction/attempt를 재동기화할 때 미수집 메타데이터가 기존 값을 지우지 않으며 명시적인 `{}`·`[]`는 원본 값을 따른다.
+KYC V11의 `request_options`, `provider_calls`도 SQLite에 저장한다. 원격 컬럼이 없는 구버전은 NULL로 읽고 로컬 컬럼은 자동 추가한다. 같은 id/transaction/attempt를 재동기화할 때 미수집 메타데이터가 기존 값을 지우지 않으며 명시적인 `{}`·`[]`는 원본 값을 따른다. 상세 화면은 OCR·SSA 결과 제목 옆에 실제 공급자를 색상 글씨로 표시한다. USEB와 OCR Trust 모두 파란색이며 호출 기록이 없는 과거 데이터에는 공급자 이름을 표시하지 않는다. 별도 호출 내역과 요청 옵션 영역은 표시하지 않는다. eKYC 비교 결과는 추가 SSA가 실행되면 해당 결과이고 아니면 원래 OCR 결과다. 과거 호출 기록과 실제 접속 IP를 추정하지 않는다.
 
 OCR provider 구분은 JSON 내부 키의 camelCase/snake_case 형태를 추정하지 않고 운영 DB의 `ekyc_result`, `shadow_result` 컬럼을 그대로 따른다. 각 응답의 `data` 또는 `content`에서는 두 표기법을 모두 지원한다. 이름은 값이 있는 `user_name`/`userName`을 우선 사용하고, 없으면 `user_name_eng`/`userNameEng`를 상세 표시와 비교 집계에 사용한다. 필드 일치율의 양쪽 값 존재 건수는 `null`, 누락, 빈 문자열, 공백 문자열을 제외하고 두 결과에 실제 값이 모두 있는 행만 집계한다. 양쪽 provider에 OCR 데이터가 존재하는 요청에서 특정 필드만 한쪽에 있으면 해당 필드를 불일치로 표시한다. 한 provider의 비교 대상 OCR 필드가 모두 비어 있거나 양쪽 모두 해당 필드가 비어 있으면 비교 불가로 처리하고 OCR 필드 불일치에서는 제외한다. 요청 상세의 불일치 필드는 문자 단위 차이를 eKYC와 Shadow 색상으로 나누어 강조하며, 한쪽 값이 비어 있으면 `값 없음`으로 표시한다.
 
@@ -287,7 +287,7 @@ docker compose restart shadow-dashboard
 .venv/bin/python -m shadow_app.dashboard.preview --port 8766
 ```
 
-`http://127.0.0.1:8766`에서 여섯 신분증과 구분 불가 신분증의 빈칸 표시, OCR/SSA/동시 선택, 오류·종류 미상·백필 사례를 확인한다. `.env`, 운영 DB, S3, 외부 OCR API를 사용하지 않는다. 상세한 집계 기준은 [대시보드 README](shadow_app/dashboard/README.md)를 따른다.
+`http://127.0.0.1:8766`에서 여섯 신분증과 구분 불가 신분증의 빈칸 표시, OCR/SSA/동시 선택, 공급자 표시·오류·종류 미상·백필 사례를 확인한다. `.env`, 운영 DB, S3, 외부 OCR API를 사용하지 않는다. 상세한 집계 기준은 [대시보드 README](shadow_app/dashboard/README.md)를 따른다.
 
 
 ### 특정 행 Shadow OCR 재요청
