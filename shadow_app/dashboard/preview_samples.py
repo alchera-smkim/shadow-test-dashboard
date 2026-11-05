@@ -50,10 +50,33 @@ def sample_rows():
                     shadow = {'type': 'about:blank', 'status': 503, 'code': 'Z0002',
                               'detail': 'Synthetic provider unavailable'}
                     errors = [{'stage': 'SHADOW_PROVIDER', 'type': 'HttpServerError'}]
+                options = {'ssa_mode': op != 0 and scenario == 1, 'secret_mode': False}
+                if doc == 'driver_license':
+                    options['driver_type'] = scenario == 2
+                    options['serial_mode'] = False
+                endpoint = '/ocr/idcard-driver' if doc in ('idcard', 'driver_license') else '/ocr/' + doc.replace('_', '-')
+                shadow_endpoint = '/ocr/driver-license' if doc == 'driver_license' else '/ocr/' + doc.replace('_', '-')
+                baseline = op != 0 and not options['ssa_mode']
+                reference_ms = 110 + index * 7
+                calls = [
+                    {'phase': 'ORIGINAL', 'provider': 'USEB', 'endpoint': 'https://lb1.useb.co.kr' + endpoint,
+                     'invoked': True, 'success': True, 'httpStatus': 200,
+                     'elapsedMs': reference_ms - 30 if baseline else reference_ms},
+                    {'phase': 'BASELINE_SSA', 'provider': 'USEB', 'endpoint': 'https://lb1.useb.co.kr' + endpoint,
+                     'invoked': baseline, 'success': True if baseline else None,
+                     'httpStatus': 200 if baseline else None, 'elapsedMs': reference_ms if baseline else None,
+                     'skipReason': None if baseline else 'ORIGINAL_SSA_ENABLED' if options['ssa_mode'] else 'SSA_DISABLED'},
+                    {'phase': 'SHADOW', 'provider': 'OCR_TRUST',
+                     'endpoint': 'https://ocr-trust-prod.useb.co.kr' + shadow_endpoint,
+                     'invoked': True, 'success': scenario != 3,
+                     'httpStatus': 503 if scenario == 3 else 200, 'elapsedMs': 95 + index * 6,
+                     'failureType': 'HttpServerError' if scenario == 3 else None},
+                ]
                 rows.append({**dict.fromkeys(COLUMNS, ''), 'id': str(index),
                     'transaction_id': f'demo-tx-{index:03d}', 'attempt_id': f'demo-attempt-{index:03d}',
                     'customer_id': str(100 + (index % 3)),
                     'request_path': '/api/ocr/idcard-driver' if doc in ('idcard', 'driver_license') else '/api/ocr/' + doc.replace('_', '-'),
+                    'request_options': json.dumps(options), 'provider_calls': json.dumps(calls),
                     'customer_name': ('예시 고객사 A', '예시 고객사 B', '예시 고객사 C')[index % 3],
                     'requested_operations': op, 's3_image_url': f'synthetic/{index}.svg',
                     'created_at': f'2026-10-06 10:{index % 60:02d}:00',
@@ -64,6 +87,7 @@ def sample_rows():
     extra = copy.deepcopy(rows[36])
     extra.update(id='65', transaction_id='demo-legacy', attempt_id='demo-legacy-attempt',
                  requested_operations='OCR', created_at='2026-09-23 12:00:00',
+                 request_options=None, provider_calls=None,
                  ssa_backfill_sources={'quram': True, 'shadow': True})
     for provider in ('ekyc_result', 'shadow_result'):
         response = json.loads(extra[provider])
@@ -77,14 +101,26 @@ def sample_rows():
             'created_at': '2026-10-06 11:00:00', 's3_image_url': f'synthetic/{index}.svg',
             'ekyc_result': '{"success":true,"data":{}}',
             'shadow_result': '{"result":{"code":"G0001"},"content":{"auto_confirm":true}}'})
-    # Request route still identifies the shared group when eKYC recognizes no ID.
+    # Keep unclassified shared-route requests with a blank document label.
     failed = copy.deepcopy(rows[12])
     failed.update(id='69', transaction_id='demo-unrecognized-idcard-driver',
                   attempt_id='demo-unrecognized-attempt', document_type=None,
                   request_path='/api/ocr/idcard-driver', requested_operations=0,
+                  request_options=None, provider_calls=None,
                   s3_image_url='synthetic/69.svg', created_at='2026-10-06 11:01:00',
                   ekyc_result=json.dumps({'success': False, 'message': 'Synthetic OCR not recognized', 'data': {}}))
     rows.append(failed)
+    # The original OCR succeeds while an additional baseline SSA call fails.
+    baseline_failure = copy.deepcopy(rows[20])
+    baseline_failure.update(id='70', transaction_id='demo-baseline-failure',
+                            attempt_id='demo-baseline-failure-attempt', created_at='2026-10-06 11:02:00',
+                            s3_image_url='synthetic/70.svg',
+                            ekyc_result=json.dumps({'success': False, 'error_code': 'O008', 'message': 'Synthetic baseline SSA failure'}),
+                            error_details=json.dumps([{'stage': 'EKYC_PROVIDER', 'type': 'ProviderReportedFailure'}]))
+    calls = json.loads(baseline_failure['provider_calls'])
+    calls[1].update(success=False, httpStatus=502, failureType='ProviderReportedFailure')
+    baseline_failure['provider_calls'] = json.dumps(calls)
+    rows.append(baseline_failure)
     return rows
 
 

@@ -59,13 +59,15 @@ class ScopedShadowTest(unittest.TestCase):
             selected = [r for r in records if r['document'] == doc]
             self.assertTrue(selected, doc)
             operations = {r['operation'] for r in selected}
-            self.assertEqual({'OCR'} if doc == 'alien_back' else {'OCR', 'SSA', 'OCR_SSA'}, operations)
+            self.assertEqual({'OCR'} if doc in ('alien_back', 'idcard_driver') else {'OCR', 'SSA', 'OCR_SSA'}, operations)
         idcard = next(r for r in records if r['id'] == '1')
         self.assertIn('jumin_no1', idcard['fields'])
         self.assertNotIn('passport_no', idcard['fields'])
         driver = next(r for r in records if r['id'] == '13')
         self.assertIn('driver_no', driver['fields'])
-        self.assertEqual(idcard['document'], driver['document'])
+        self.assertEqual('idcard', idcard['document'])
+        self.assertEqual('driver_license', driver['document'])
+        self.assertNotIn('driver_no', idcard['fields'])
         alien = next(r for r in records if r['document'] == 'alien')
         self.assertIn('visa', alien['fields'])
 
@@ -261,14 +263,20 @@ const change=(id,value)=>{$(id).value=value;$(id).handlers.change({target:$(id)}
 const ids=()=>[...$('cases').innerHTML.matchAll(/data-detail="([^"]+)"/g)].map(m=>m[1]);
 assert.ok(FIELD_META.some(f=>f.key==='passport_no'));
 assert.ok(FIELD_META.some(f=>f.key==='jumin_no1'));assert.ok(FIELD_META.some(f=>f.key==='permission_date'));
-change('documentFilter','idcard_driver');assert.equal(ids().length,25);assert.ok(ids().includes('69'));
-assert.ok($('cases').innerHTML.includes('주민등록증/운전면허증'));
+assert.ok(!$('documentFilter').innerHTML.includes('value="idcard_driver"'));
+assert.equal(DATA.find(r=>r.id==='69').documentLabel,'');
+change('documentFilter','');assert.ok(ids().includes('69'));
+assert.match($('cases').innerHTML,/<tr><td>10-06 11:01<\/td><td>[^<]*<\/td><td><\/td>/);
+openDetail('69');assert.ok($('detailBody').innerHTML.includes('<small>신분증 종류</small><code></code>'));
+assert.ok(!$('detailBody').innerHTML.includes('주민등록증/운전면허증 (과거)'));
+change('documentFilter','driver_license');assert.equal(ids().length,13);assert.ok(ids().includes('13'));
+assert.ok($('cases').innerHTML.includes('운전면허증'));
 assert.ok($('ocrFieldFilter').innerHTML.includes('주민번호 앞자리 (jumin_no1)'));
 assert.ok($('ocrFieldFilter').innerHTML.includes('면허번호 (driver_no)'));
 assert.ok(!$('ocrFieldFilter').innerHTML.includes('passport_no'));
 assert.ok(!$('documentFilter').innerHTML.includes('value="unknown"'));
-assert.ok(!$('documentFilter').innerHTML.includes('value="driver_license"'));
-openDetail('69');assert.ok($('detailBody').innerHTML.includes('주민등록증/운전면허증'));assert.ok(!$('detailBody').innerHTML.includes('요청 경로'));assert.ok(!$('detailBody').innerHTML.includes('/api/ocr/idcard-driver'));
+assert.ok($('documentFilter').innerHTML.includes('value="driver_license"'));
+openDetail('69');assert.ok($('detailBody').innerHTML.includes('요청 경로'));assert.ok($('detailBody').innerHTML.includes('/api/ocr/idcard-driver'));assert.ok(!$('detailBody').innerHTML.includes('provider-name'));assert.ok(!$('detailBody').innerHTML.includes('공급자 미수집'));assert.ok(!$('detailBody').innerHTML.includes('공급자 호출'));
 change('ocrFieldFilter','driver_no');change('documentFilter','passport_overseas');assert.equal($('ocrFieldFilter').value,'none');
 assert.ok($('ocrFieldFilter').innerHTML.includes('만료일 (expiry_date)'));assert.ok(!$('ocrFieldFilter').innerHTML.includes('driver_no'));
 change('documentFilter','alien_back');assert.equal(ids().length,4);assert.ok($('ocrFieldFilter').innerHTML.includes('permission_date'));assert.ok(!$('ocrFieldFilter').innerHTML.includes('passport_no'));
@@ -276,13 +284,15 @@ openDetail('63');assert.ok($('detailBody').innerHTML.includes('array-value'));as
 change('documentFilter','');assert.equal(casePageCount,2);
 const configCells=()=>[...$('configRows').innerHTML.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map(m=>m[1]);
 showConfigs({configs:[{customer_id:'1',enabled:0,idcard:0,driver_license:2,passport:1,passport_overseas:2,alien:0,alien_back:null}]});
-assert.equal(configCells().length,7);assert.ok(configCells()[1].includes('OCR</span>'));assert.ok(!configCells()[1].includes('OCR + SSA'));
-assert.ok(configCells()[2].includes('SSA</span>'));assert.ok(configCells()[3].includes('OCR + SSA'));assert.ok(configCells()[5].includes('OFF'));
+assert.equal(configCells().length,8);assert.ok(configCells()[1].includes('OCR</span>'));assert.ok(!configCells()[1].includes('OCR + SSA'));
+assert.ok(configCells()[2].includes('OCR + SSA'));assert.ok(configCells()[3].includes('SSA</span>'));assert.ok(configCells()[4].includes('OCR + SSA'));assert.ok(configCells()[6].includes('OFF'));
 assert.ok($('configRows').innerHTML.includes('config-paused'));assert.ok(!$('configRows').innerHTML.includes('status good'));
 assert.ok(!$('configRows').innerHTML.includes('미사용'));assert.ok(!$('configRows').innerHTML.includes('전체 OFF'));assert.ok(!$('configRows').innerHTML.includes('선택 보존'));
-showConfigs({configs:[{customer_id:'1',enabled:1,idcard:null,driver_license:2}]});assert.ok(configCells()[1].includes('OFF'));assert.ok(!$('configRows').innerHTML.includes('status good'));
+showConfigs({configs:[{customer_id:'1',enabled:1,idcard:null,driver_license:2}]});assert.ok(configCells()[1].includes('OFF'));assert.ok(configCells()[2].includes('status good'));
 showConfigs({configs:[{customer_id:'1',enabled:1,idcard:2,driver_license:0}]});assert.ok(configCells()[1].includes('status good'));assert.ok(configCells()[1].includes('OCR + SSA'));
-showConfigs({configs:[]});assert.ok($('configRows').innerHTML.includes('colspan="7"'));
+showConfigs({configs:[]});assert.ok($('configRows').innerHTML.includes('colspan="8"'));
+change('documentFilter','idcard');assert.equal(ids().length,12);assert.ok(!$('ocrFieldFilter').innerHTML.includes('driver_no'));
+change('documentFilter','');
 change('customer','no-such-customer');assert.equal(ids().length,0);change('customer','');
 const backfill=DATA.find(r=>r.id==='65');openDetail('65');assert.ok(!$('detailBody').innerHTML.includes('과거 백필'));assert.ok(!$('detailBody').innerHTML.includes('수집 통계에서 제외'));assert.ok(ssaCell(backfill).includes('FAKE'));
 const missing=DATA.find(r=>r.id==='67'); assert.ok(ssaCell(missing).includes('판정 불가'));

@@ -20,7 +20,9 @@ S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
 | 이미지 백업 + 운영 DB 동기화 + 임시 SSA 백필 | 매일 03:00 KST | `/data/shadow.db`, 서버 `./data/images` | 기존 데이터로 계속 서비스하고 다음 실행 때 재시도 |
 | 대시보드 | 컨테이너 실행 중 상시 | 메모리에서 HTML 생성 | 최근 정상 데이터 표시 |
 
-매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 `customers`를 조인하고 `ocr_ssa_shadow_configs`를 읽어 고객사별 다섯 신분증 그룹의 OFF/OCR/SSA/OCR+SSA 설정을 표시한다. 주민등록증/운전면허증은 `idcard` 값만 표시하고 전체 실행이 OFF인 고객사의 선택 칩은 회색으로 표시한다. 기존 여섯 설정 컬럼은 유지한다. eKYC의 공용 `/ocr/idcard-driver` 실행은 `idcard`만 사용하고 `driver_license`는 실행 판단에서 제외한다. 문서 값 0은 OCR이며 NULL만 OFF다. 설정 동기화에는 ais-kyc V9 문서 컬럼이 필요하고 기존 SQLite 컬럼은 자동 추가한다. 신분증 필터·목록·상세는 저장된 `request_path`만으로 구분하며 `/api/ocr/idcard-driver`는 주민등록증/운전면허증, `/api/ocr/passport-overseas`는 해외여권으로 표시한다. OCR `id_type`, document_type 또는 현재 고객사 설정으로 과거 신분증을 추정하지 않는다. 요청 경로 컬럼이 없는 기존 원격 스키마도 동기화할 수 있으며, 경로 정보가 없는 행은 전체 목록에 —로 남기고 개별 신분증 필터에서 제외한다. 설정 행이 없는 고객사는 미사용으로 표시된다.
+매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 `customers`를 조인하고 `ocr_ssa_shadow_configs`를 읽어 고객사별 여섯 신분증의 OFF/OCR/SSA/OCR+SSA 설정을 표시한다. 주민등록증은 `idcard`, 운전면허증은 `driver_license`를 각각 사용하고 전체 실행이 OFF인 고객사의 선택 칩은 회색으로 표시한다. 문서 값 0은 OCR이며 NULL만 OFF다. 설정 동기화에는 ais-kyc V9 문서 컬럼이 필요하고 기존 SQLite 컬럼은 자동 추가한다. 설정 행이 없는 고객사는 문서별 OFF로 표시된다.
+
+신분증 필터·목록·상세는 저장된 요청 경로와 옵션으로 구분한다. `/api/ocr/idcard-driver`의 `request_options`가 JSON 객체이면 `driver_type=true`와 `false` 모두 운전면허증, 키 미포함은 주민등록증이다. 옵션 미수집·잘못된 옵션으로 둘을 구분할 수 없으면 신분증 이름을 빈칸으로 표시하며 별도 필터는 제공하지 않는다. OCR `id_type`, `document_type` 또는 현재 고객사 설정으로 과거 신분증을 추정하지 않는다. 경로가 없는 행은 전체 목록에 —로 남기고 개별 신분증 필터에서 제외한다.
 
 KYC V11의 `request_options`, `provider_calls`도 SQLite에 저장한다. 원격 컬럼이 없는 구버전은 NULL로 읽고 로컬 컬럼은 자동 추가한다. 같은 id/transaction/attempt를 재동기화할 때 미수집 메타데이터가 기존 값을 지우지 않으며 명시적인 `{}`·`[]`는 원본 값을 따른다.
 
@@ -285,7 +287,7 @@ docker compose restart shadow-dashboard
 .venv/bin/python -m shadow_app.dashboard.preview --port 8766
 ```
 
-`http://127.0.0.1:8766`에서 주민등록증/운전면허증을 묶은 다섯 요청 그룹과 OCR/SSA/동시 선택, eKYC 인식 불가·오류·종류 미상·백필 사례를 확인한다. `.env`, 운영 DB, S3, 외부 OCR API를 사용하지 않는다. 상세한 집계 기준은 [대시보드 README](shadow_app/dashboard/README.md)를 따른다.
+`http://127.0.0.1:8766`에서 여섯 신분증과 구분 불가 신분증의 빈칸 표시, OCR/SSA/동시 선택, 오류·종류 미상·백필 사례를 확인한다. `.env`, 운영 DB, S3, 외부 OCR API를 사용하지 않는다. 상세한 집계 기준은 [대시보드 README](shadow_app/dashboard/README.md)를 따른다.
 
 
 ### 특정 행 Shadow OCR 재요청

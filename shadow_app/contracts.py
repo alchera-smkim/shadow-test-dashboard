@@ -12,12 +12,9 @@ DOCUMENTS = {
     "passport": "국내여권", "passport_overseas": "해외여권",
     "alien": "외국인등록증 앞면", "alien_back": "외국인등록증 뒷면",
 }
-# Preserve the six existing config columns and historical repair classifications.
-# Dashboard groups follow the five request endpoints instead.
 REQUEST_DOCUMENT_LABELS = {
-    "idcard_driver": "주민등록증/운전면허증",
-    "passport": "국내여권", "passport_overseas": "해외여권",
-    "alien": "외국인등록증 앞면", "alien_back": "외국인등록증 뒷면",
+    **DOCUMENTS,
+    "idcard_driver": "",
 }
 REQUEST_OPTION_KEYS = (
     "driver_type", "serial_mode", "ssa_mode", "mask_mode", "secret_mode",
@@ -86,17 +83,22 @@ def document(ekyc, shadow) -> tuple[str, str]:
 
 REQUEST_DOCUMENTS = {
     "/ocr/idcard-driver": "idcard_driver",
+    "/ocr/idcard": "idcard", "/ocr/driver-license": "driver_license",
     "/ocr/passport": "passport", "/ocr/passport-overseas": "passport_overseas",
     "/ocr/alien": "alien", "/ocr/alien-back": "alien_back",
 }
 
 
 def request_document(row) -> tuple[str, str]:
-    """Classify from the stored request path, independently of OCR results."""
+    """Classify from recorded request metadata, independently of OCR results."""
     path = str(row.get("request_path") or "").strip().split("?", 1)[0].rstrip("/")
     if path.startswith("/api/"):
         path = path[4:]
     routed = REQUEST_DOCUMENTS.get(path)
+    if routed == "idcard_driver":
+        options = request_options(row.get("request_options"))
+        if options is not None:
+            return ("driver_license" if "driver_type" in options else "idcard"), "요청 옵션"
     if routed:
         return routed, "요청 경로"
     return "unknown", "요청 경로 정보 없음 또는 미지원 경로"

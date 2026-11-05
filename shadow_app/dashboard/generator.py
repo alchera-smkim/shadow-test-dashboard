@@ -23,7 +23,7 @@ from shadow_app.responses import (
     response_message,
     response_state,
 )
-from shadow_app.contracts import REQUEST_DOCUMENT_LABELS, request_document, request_options, operation
+from shadow_app.contracts import DOCUMENTS, REQUEST_DOCUMENT_LABELS, request_document, request_options, operation
 
 
 COLUMNS = (
@@ -244,6 +244,13 @@ def records_from_rows(rows) -> list[dict]:
         shadow_call = next((c for c in calls if c["phase"] == "SHADOW" and c["invoked"] is True), None)
         doc, doc_source = request_document(source)
         field_keys = list(FIELD_PROFILES.get(doc, PASSPORT_FIELDS))
+        if doc == "driver_license" and options is not None:
+            for key, option in (("driver_type", "driver_type"), ("serial_no", "serial_mode")):
+                camel = next(f[2] for f in FIELDS if f[0] == key)
+                if options.get(option) is False and not any(
+                    has_ocr_value(first_value(data, key, camel)) for data in (ekyc_data, shadow_data)
+                ):
+                    field_keys.remove(key)
         if doc == "idcard_driver":
             field_keys = list(FIELD_PROFILES["idcard"])
         for key, _label, camel, snake in FIELDS:
@@ -402,6 +409,7 @@ def render(records: list[dict]) -> str:
     )
     return (TEMPLATE.replace("__DATA__", payload).replace("__FIELDS__", field_meta)
             .replace("__DOCUMENTS__", json.dumps(REQUEST_DOCUMENT_LABELS, ensure_ascii=False))
+            .replace("__CONFIG_DOCUMENTS__", json.dumps(DOCUMENTS, ensure_ascii=False))
             .replace("__FIELD_PROFILES__", json.dumps(FIELD_PROFILES, ensure_ascii=False)))
 
 
@@ -421,7 +429,7 @@ TEMPLATE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="해외여권 eKYC와 Shadow OCR·SSA 비교 대시보드">
+  <meta name="description" content="신분증별 eKYC와 Shadow OCR·SSA 비교 대시보드">
   <title>Shadow Test Report</title>
   <script>try{document.documentElement.dataset.theme=localStorage.getItem('shadow-theme')||'light'}catch(e){document.documentElement.dataset.theme='light'}</script>
   <style>
@@ -483,9 +491,9 @@ TEMPLATE = r'''<!doctype html>
 </main>
 <dialog id="detailDialog"><div class="dialog-head"><h2 id="detailTitle">요청 상세</h2><button class="close-btn" id="closeDialog" type="button">닫기</button></div><div class="dialog-body" id="detailBody"></div></dialog>
 <dialog id="fieldStatsDialog"><div class="dialog-head"><div><h2>OCR 필드 완전 일치율</h2><div class="hint">양쪽 값이 모두 있는 행만 대상 · 대소문자와 공백 정규화 후 한 글자라도 다르면 불일치</div></div><button class="close-btn" id="fieldStatsClose" type="button">닫기</button></div><div class="dialog-body"><div class="table-scroll"><table><thead><tr><th>필드</th><th class="center">양쪽 값 존재 건수</th><th class="center">완전 일치 건수</th><th>완전 일치율</th></tr></thead><tbody id="fields"></tbody></table></div></div></dialog>
-<dialog id="configDialog"><div class="dialog-head"><h2>고객사별 Shadow Test 설정</h2><button class="close-btn" id="configClose" type="button">닫기</button></div><div class="dialog-body"><p class="hint">운영 DB에서 동기화한 현재 설정입니다. 현재 설정은 과거 요청의 집계에 적용하지 않습니다.</p><div class="dialog-table"><table class="config-table"><thead><tr><th>고객사</th><th>주민등록증/운전면허증</th><th>국내여권</th><th>해외여권</th><th>외국인 앞면</th><th>외국인 뒷면</th><th>변경 시각</th></tr></thead><tbody id="configRows"></tbody></table></div></div></dialog>
+<dialog id="configDialog"><div class="dialog-head"><h2>고객사별 Shadow Test 설정</h2><button class="close-btn" id="configClose" type="button">닫기</button></div><div class="dialog-body"><p class="hint">운영 DB에서 동기화한 현재 설정입니다. 현재 설정은 과거 요청의 집계에 적용하지 않습니다.</p><div class="dialog-table"><table class="config-table"><thead><tr><th>고객사</th><th>주민등록증</th><th>운전면허증</th><th>국내여권</th><th>해외여권</th><th>외국인 앞면</th><th>외국인 뒷면</th><th>변경 시각</th></tr></thead><tbody id="configRows"></tbody></table></div></div></dialog>
 <script>
-const DATA=__DATA__; const FIELD_META=__FIELDS__; const DOCUMENT_META=__DOCUMENTS__; const FIELD_PROFILES=__FIELD_PROFILES__;
+const DATA=__DATA__; const FIELD_META=__FIELDS__; const DOCUMENT_META=__DOCUMENTS__; const CONFIG_DOCUMENT_META=__CONFIG_DOCUMENTS__; const FIELD_PROFILES=__FIELD_PROFILES__;
 const $=id=>document.getElementById(id); const pct=(n,d)=>d?`${(n/d*100).toFixed(1)}%`:'—';
 const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function characterDiff(leftValue,rightValue){
@@ -527,7 +535,7 @@ const operationLabel=op=>({OCR:'OCR',SSA:'SSA만',OCR_SSA:'OCR + SSA',UNKNOWN:'�
 const hasOcr=r=>['OCR','OCR_SSA'].includes(r.operation),hasSsa=r=>['SSA','OCR_SSA'].includes(r.operation);
 const rowFields=r=>FIELD_META.filter(f=>r.fieldKeys.includes(f.key));
 const timeLabel=v=>typeof v==='number'?`${v.toLocaleString()} ms`:'—';
-$('documentFilter').innerHTML='<option value="">모든 신분증</option>'+Object.entries(DOCUMENT_META).map(([key,label])=>`<option value="${key}">${label}</option>`).join('');
+$('documentFilter').innerHTML='<option value="">모든 신분증</option>'+Object.entries(DOCUMENT_META).filter(([,label])=>label).map(([key,label])=>`<option value="${key}">${label}</option>`).join('');
 function refreshOcrFields(){
  const doc=$('documentFilter').value,previous=$('ocrFieldFilter').value;
  const keys=new Set([...(FIELD_PROFILES[doc]||[]),...visibleData.filter(r=>r.document===doc).flatMap(r=>r.fieldKeys)]);
@@ -591,12 +599,12 @@ function showConfigs(status){
  const configs=status.configs||[],labels={0:'OCR',1:'SSA',2:'OCR + SSA'};
  $('configRows').innerHTML=configs.length?configs.map(c=>{
   const enabled=Number(c.enabled)===1;
-  const cells=Object.keys(DOCUMENT_META).map(key=>{
-   const value=c[key==='idcard_driver'?'idcard':key],label=value==null?'OFF':labels[value]||'설정 미상';
+  const cells=Object.keys(CONFIG_DOCUMENT_META).map(key=>{
+   const value=c[key],label=value==null?'OFF':labels[value]||'설정 미상';
    return `<td class="${!enabled&&value!=null?'config-paused':''}"><span class="status ${enabled&&value!=null&&labels[value]?'good':''}">${label}</span></td>`;
   }).join('');
   return `<tr><td>${esc(c.customer_id)}${c.customer_name?' - '+esc(c.customer_name):''}</td>${cells}<td>${esc(c.updated_at||'설정 행 없음')}</td></tr>`;
- }).join(''):'<tr><td colspan="7">동기화된 설정이 없습니다.</td></tr>';
+ }).join(''):'<tr><td colspan="8">동기화된 설정이 없습니다.</td></tr>';
 }
 const compactTime=value=>value?value.slice(5,16):'';
 async function refreshSystemStatus(){try{const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw new Error(String(response.status));const status=await response.json();$('dataStatus').textContent=`전체 결과 ${Number(status.records||0).toLocaleString()}건`;$('dataStatusTime').textContent=status.newest_created_at?`최신 ${compactTime(status.newest_created_at)}`:'결과 데이터 없음';showConfigs(status)}catch(error){const newest=DATA.map(r=>r.created).filter(Boolean).sort().at(-1);$('dataStatus').textContent=`전체 결과 ${DATA.length.toLocaleString()}건`;$('dataStatusTime').textContent=newest?`최신 ${compactTime(newest)}`:'결과 데이터 없음';showConfigs({configs:[]})}}
@@ -606,7 +614,7 @@ function shadowAutoConfirmDetail(r){const value=r.shadowAutoConfirm;const label=
 function openDetail(id){
  const r=DATA.find(x=>x.id===id);if(!r)return;
  const icon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h7l2 2h9v9.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5Z"/><path d="M3 7.5V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2.5"/></svg>';
-$('detailBody').innerHTML=`<div class="detail-image"><img src="/api/images/${encodeURIComponent(r.id)}" alt="Shadow 요청 이미지"><div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div></div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>신분증 종류</small><code>${esc(r.documentLabel)}</code></div><div><small>실행 작업</small><code>${operationLabel(r.operation)}</code></div><div><small>attempt_id (요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div>${hasOcr(r)?`<section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small>eKYC 결과</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small>Shadow 결과</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}${shadowAutoConfirmDetail(r)}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${rowFields(r).map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?fieldDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:valueText(v.ekyc)}</td><td class="raw">${diff?diff.shadow:valueText(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}</tbody></table></div></section>`:`<div class="detail-section-note">${r.operation==='UNKNOWN'?'실행 작업 미상 · OCR 비교에서 제외':'OCR 미선택 · 응답의 OCR 필드는 집계에서 제외'}</div>`}${ssaBackfillDetail(r)}`;
+$('detailBody').innerHTML=`<div class="detail-image"><img src="/api/images/${encodeURIComponent(r.id)}" alt="Shadow 요청 이미지"><div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div></div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>신분증 종류</small><code>${esc(r.documentLabel)}</code></div><div><small>요청 경로</small><code>${esc(r.requestPath||'—')}</code></div><div><small>분류 기준</small><code>${esc(r.documentSource)}</code></div><div><small>실행 작업</small><code>${operationLabel(r.operation)}</code></div><div><small>attempt_id (요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div>${hasOcr(r)?`<section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small>eKYC 결과</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small>Shadow 결과</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}${shadowAutoConfirmDetail(r)}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${rowFields(r).map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?fieldDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:valueText(v.ekyc)}</td><td class="raw">${diff?diff.shadow:valueText(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}</tbody></table></div></section>`:`<div class="detail-section-note">${r.operation==='UNKNOWN'?'실행 작업 미상 · OCR 비교에서 제외':'OCR 미선택 · 응답의 OCR 필드는 집계에서 제외'}</div>`}${ssaBackfillDetail(r)}`;
  $('detailDialog').showModal()
 }
 [['caseFirst',()=>1],['casePrev',()=>casePage-1],['caseNext',()=>casePage+1],['caseLast',()=>casePageCount]].forEach(([id,page])=>$(id).addEventListener('click',()=>{if(validateDateRange()){casePage=page();renderCases(filtered())}}));

@@ -31,8 +31,35 @@ def call(phase, **changes):
 
 
 class ShadowMetadataTest(unittest.TestCase):
+    def test_driver_option_presence_distinguishes_false_from_omission_and_legacy_null(self):
+        for value, expected in (({}, 'idcard'), ({'ssa_mode': False}, 'idcard'),
+                                ({'driver_type': False}, 'driver_license'), ({'driver_type': True}, 'driver_license')):
+            for serialized in (value, json.dumps(value)):
+                with self.subTest(options=serialized):
+                    self.assertEqual(expected, request_document(sample(request_options=serialized))[0])
+        for value in (None, '', 'null', '[]', 'broken', {'driver_type': None}, {'driver_type': 'false'}, {'driver_type': 0}):
+            with self.subTest(options=value):
+                self.assertEqual('idcard_driver', request_document(sample(request_options=value))[0])
+        self.assertEqual('passport_overseas', request_document(sample(
+            request_path='/api/ocr/passport-overseas', request_options={'driver_type': True}))[0])
 
+    def test_document_profiles_do_not_require_license_fields_on_resident_card(self):
+        left, right = records_from_rows([sample(request_options={}), sample(request_options={'driver_type': False})])
+        self.assertEqual('idcard', left['document'])
+        self.assertNotIn('driver_no', left['fieldKeys'])
+        self.assertEqual('driver_license', right['document'])
+        self.assertIn('driver_no', right['fieldKeys'])
+        self.assertEqual('success', right['shadowState'])
+        self.assertFalse(right['shadowAutoConfirm'])
 
+    def test_undistinguished_cards_keep_their_rows_with_a_blank_document_label(self):
+        for options in (None, '', 'null', 'invalid', {'driver_type': None}):
+            with self.subTest(options=options):
+                record = records_from_rows([sample(request_options=options)])[0]
+                self.assertEqual('idcard_driver', record['document'])
+                self.assertEqual('', record['documentLabel'])
+                self.assertEqual('1', record['id'])
+                self.assertIn('user_name', record['fields'])
 
     def test_kyc_camel_case_call_metadata_from_csv_keeps_timings_and_actual_providers(self):
         calls = [
@@ -76,9 +103,59 @@ class ShadowMetadataTest(unittest.TestCase):
         self.assertIsNone(calls[1]['httpStatus'])
         self.assertEqual('ORIGINAL_FAILURE', calls[1]['skipReason'])
 
+    def test_metadata_migrates_from_old_sqlite_and_roundtrips_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'shadow.db'
+            with sqlite3.connect(path) as db:
+                columns = tuple(COLUMNS) + ('customer_name', 'local_image_path', 'synced_at')
+                db.execute('CREATE TABLE shadow_results (' + ','.join(
+                    name + (' TEXT PRIMARY KEY' if name == 'id' else ' TEXT') for name in columns) + ')')
+            store = LocalStore(path)
+            store.upsert_results([sample()])
+            self.assertIsNone(store.list_results()[0]['request_options'])
+            store.upsert_results([sample(request_options={'driver_type': False}, provider_calls=[call('ORIGINAL')])])
+            saved = store.list_results()[0]
+            self.assertEqual({'driver_type': False}, json.loads(saved['request_options']))
+            self.assertEqual('ORIGINAL', json.loads(saved['provider_calls'])[0]['phase'])
+            self.assertEqual('driver_license', records_from_rows([saved])[0]['document'])
 
+    def test_unrequested_license_extras_do_not_block_complete_comparisons(self):
+        options = {'driver_type': False, 'serial_mode': False}
+        record = records_from_rows([sample(request_options=options)])[0]
+        self.assertNotIn('driver_type', record['fieldKeys'])
+        self.assertNotIn('serial_no', record['fieldKeys'])
+        record = records_from_rows([sample(request_options={**options, 'driver_type': True})])[0]
+        self.assertIn('driver_type', record['fieldKeys'])
+        record = records_from_rows([sample(request_options=options,
+            shadow_result='{"success":true,"data":{"driverType":"SAMPLE"}}')])[0]
+        self.assertIn('driver_type', record['fieldKeys'])
 
+    def test_headered_csv_imports_new_metadata_without_changing_legacy_columns(self):
+        row = sample(request_options='{"driver_type":false}', provider_calls=json.dumps([call('ORIGINAL')]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'sample.csv'
+            with path.open('w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                writer.writeheader()
+                writer.writerow(row)
+            record = read_rows(path)[0]
+            self.assertEqual('driver_license', record['document'])
+            self.assertEqual('USEB', record['ekycProvider'])
 
+    def test_source_refresh_preserves_known_metadata_only_for_the_same_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalStore(Path(directory) / 'shadow.db')
+            store.upsert_results([sample(request_options={'driver_type': False}, provider_calls=[call('ORIGINAL')])])
+            for missing in (None, '', 'null'):
+                store.upsert_results([sample(request_options=missing, provider_calls=missing)])
+                self.assertEqual('driver_license', records_from_rows(store.list_results())[0]['document'])
+                self.assertTrue(json.loads(store.list_results()[0]['provider_calls']))
+            store.upsert_results([sample(request_options={}, provider_calls=[])])
+            saved = store.list_results()[0]
+            self.assertEqual('idcard', records_from_rows([saved])[0]['document'])
+            self.assertEqual([], json.loads(saved['provider_calls']))
+            store.upsert_results([sample(transaction_id='another', request_options=None)])
+            self.assertIsNone(store.list_results()[0]['request_options'])
 
     def test_reference_tracks_baseline_execution_including_failure(self):
         original = call('ORIGINAL', provider='OCR_TRUST')
@@ -109,6 +186,38 @@ class ShadowMetadataTest(unittest.TestCase):
         self.assertIsNone(parsed[1]['endpoint'])
         self.assertIsNone(parsed[1]['httpStatus'])
 
+    def test_source_sync_selects_and_persists_v11_columns_when_available(self):
+        source = sample(created_at=datetime(2026, 10, 23, 10), request_options={'driver_type': False},
+                        provider_calls=[call('ORIGINAL')])
+        cursor = MagicMock()
+        def fetchone():
+            sql, *params = cursor.execute.call_args.args
+            if 'SHOW COLUMNS' in sql:
+                name = params[0][0]
+                return {'Field': name} if name in ('request_path', 'request_options', 'provider_calls') else None
+            return {'sync_until': datetime(2026, 10, 23, 11)}
+        def fetchall():
+            sql = cursor.execute.call_args.args[0]
+            if 'LEFT JOIN `ocr_ssa_shadow_configs`' in sql:
+                return []
+            self.assertIn('r.request_options', sql)
+            self.assertIn('r.provider_calls', sql)
+            return [source]
+        cursor.fetchone.side_effect = fetchone
+        cursor.fetchall.side_effect = fetchall
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+        module = types.ModuleType('pymysql')
+        module.connect = MagicMock(return_value=connection)
+        cursors = types.ModuleType('pymysql.cursors')
+        cursors.DictCursor = object
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalStore(Path(directory) / 'shadow.db')
+            settings = SourceSettings('db', 3306, 'ekyc', 'reader', 'test', initial_since='2026-10-23 00:00:00')
+            with patch.dict('sys.modules', {'pymysql': module, 'pymysql.cursors': cursors}):
+                self.assertEqual(1, sync_once(store, settings))
+            self.assertEqual('driver_license', records_from_rows(store.list_results())[0]['document'])
+            self.assertEqual('USEB', records_from_rows(store.list_results())[0]['ekycProvider'])
 
 
 if __name__ == '__main__':
