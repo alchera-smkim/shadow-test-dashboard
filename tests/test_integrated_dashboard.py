@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from shadow_app.dashboard.generator import records_from_rows, render, shadow_ima
 from shadow_app.dashboard.server import BackupImageStore
 from shadow_app.database.source_sync import SourceSettings, SshTunnel, require_identifier, sync_once
 from shadow_app.database.store import LocalStore
+from shadow_app.images.backup import build_arg_parser
 from shadow_app.main import IntegratedApp, ssa_backfill_is_active
 
 
@@ -64,6 +66,21 @@ class IntegratedDashboardTest(unittest.TestCase):
             app.refresh_images_and_results()
 
         self.assertEqual([("backup", False), ("reconcile",)], events)
+
+    def test_dashboard_backup_requests_only_shadow_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = object.__new__(IntegratedApp)
+            app.backup_dir = root / "images"
+            app.store = LocalStore(root / "shadow.db")
+            with patch.dict(os.environ, {"PREFIXES": "shadow,id_crop,id_card"}), patch(
+                "shadow_app.main.subprocess.run", return_value=types.SimpleNamespace(returncode=0)
+            ) as run:
+                self.assertTrue(app.backup_images(reconcile=False))
+                command, = run.call_args.args
+                self.assertEqual("shadow", build_arg_parser().parse_args(command[2:]).prefixes)
+            with patch.dict(os.environ, {"PREFIXES": ""}):
+                self.assertEqual("shadow", build_arg_parser().parse_args([]).prefixes)
 
     def test_temporary_ssa_backfill_window_is_inclusive(self):
         with patch.dict(os.environ, {
@@ -405,7 +422,7 @@ class IntegratedDashboardTest(unittest.TestCase):
             self.assertIsNotNone(location)
             self.assertEqual(b"crop encrypted image", store.read_location(location))
 
-    def test_integrated_app_uses_id_crop_only_for_single_result_transaction(self):
+    def test_integrated_app_displays_id_card_without_exposing_a_replay_image(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data = root / "data"
@@ -413,9 +430,12 @@ class IntegratedDashboardTest(unittest.TestCase):
             crop = legacy / "314" / "tx-1" / "id_crop_314_1_tx-1_123.enc"
             crop.parent.mkdir(parents=True)
             crop.write_bytes(b"crop encrypted image")
+            id_card = crop.with_name("id_card_314_1_tx-1_456.jpg.enc")
+            id_card.write_bytes(b"id card encrypted image")
             store = LocalStore(data / "shadow.db")
             row = self.sample()
             store.upsert_results([row])
+            store.replace_image_paths({"1": str(crop)})
 
             with patch.dict(os.environ, {
                 "APP_DATA_DIR": str(data),
@@ -426,20 +446,28 @@ class IntegratedDashboardTest(unittest.TestCase):
             }):
                 app = IntegratedApp()
 
-            visible = store.list_results(with_images_only=True)
-            self.assertEqual(1, len(visible))
-            self.assertIn("id_crop_314_1_tx-1_123.enc", visible[0]["local_image_path"])
-            reference = app.runtime.snapshot()[1]["1"]
-            self.assertEqual(b"crop encrypted image", app.runtime.image_store.read_location(reference))
+            self.addCleanup(app.runtime.close)
+            self.assertIsNone(store.list_results()[0]["local_image_path"])
+            reference = app.runtime.image_reference("1")
+            self.assertEqual(id_card.resolve(), reference.container)
+            detail = json.loads(app.runtime.query_snapshot().detail("1"))
+            self.assertTrue(detail["imageAvailable"])
+            self.assertEqual("id_card", detail["imageSource"])
 
-    def test_integrated_app_does_not_share_id_crop_between_multiple_attempts(self):
+            id_card.unlink()
+            app.reconcile_images_and_reload()
+            self.assertIsNone(app.runtime.image_reference("1"))
+            detail = json.loads(app.runtime.query_snapshot().detail("1"))
+            self.assertFalse(detail["imageAvailable"])
+
+    def test_integrated_app_does_not_share_id_card_between_multiple_attempts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data = root / "data"
             legacy = root / "download"
-            crop = legacy / "314" / "tx-1" / "id_crop_314_1_tx-1_123.enc"
-            crop.parent.mkdir(parents=True)
-            crop.write_bytes(b"crop encrypted image")
+            id_card = legacy / "314" / "tx-1" / "id_card_314_1_tx-1_123.jpg.enc"
+            id_card.parent.mkdir(parents=True)
+            id_card.write_bytes(b"id card encrypted image")
             store = LocalStore(data / "shadow.db")
             first = self.sample()
             second = {**self.sample(), "id": 2, "attempt_id": "attempt-2",
@@ -453,9 +481,11 @@ class IntegratedDashboardTest(unittest.TestCase):
                 "SHADOW_LEGACY_BACKUP_DIRS": str(legacy),
                 "IMPORT_CSV_IF_EMPTY": "",
             }):
-                IntegratedApp()
+                app = IntegratedApp()
 
+            self.addCleanup(app.runtime.close)
             self.assertEqual([], store.list_results(with_images_only=True))
+            self.assertEqual({}, app.runtime.snapshot()[1])
 
     def test_only_results_with_matched_local_images_are_listed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -501,8 +531,16 @@ class IntegratedDashboardTest(unittest.TestCase):
 
             visible = store.list_results(with_images_only=True)
             self.assertEqual(1, len(visible))
+            self.addCleanup(app.runtime.close)
             self.assertEqual(str(image.resolve()), visible[0]["local_image_path"])
             self.assertEqual({"1": row["s3_image_url"]}, app.runtime.snapshot()[1])
+
+            image.unlink()
+            self.assertEqual(0, app.reconcile_images_and_reload())
+            self.assertIsNone(store.list_results()[0]["local_image_path"])
+            self.assertIsNone(app.runtime.image_reference("1"))
+            query = app.runtime.query_snapshot()
+            self.assertEqual(["1"], [row["id"] for row in query.query({})["cases"]["rows"]])
 
     def test_direct_database_mode_does_not_open_ssh(self):
         settings = SourceSettings("db.internal", 3306, "ekyc", "reader", "secret")

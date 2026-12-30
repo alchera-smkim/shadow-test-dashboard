@@ -2,7 +2,7 @@
 
 통합 앱은 bastion을 통해 운영 MySQL 결과를 로컬 SQLite로 동기화하고 이 대시보드를 갱신한다. CSV 기반 단일 HTML 생성은 로컬 분석이나 이전 데이터 반입용으로 계속 지원한다. 시도별 상세 보기에는 이름, 생년월일, 여권번호, MRZ 등 원문 개인정보가 포함된다.
 
-> 생성된 HTML 파일 자체에 개인정보가 들어 있다. 앱 자체 로그인은 없으므로 테스트 서버는 사내망에서만 접근을 허용한다. 공개 정적 호스팅에는 배포하지 않는다.
+> CSV 기반 단일 HTML과 서버의 상세 결과 API에는 원문 개인정보가 포함된다. 앱 자체 로그인은 없으므로 테스트 서버는 사내망에서만 접근을 허용한다. 공개 정적 호스팅에는 배포하지 않는다.
 
 ## 입력 컬럼
 
@@ -67,7 +67,7 @@ python3 -m http.server 8080 --directory shadow_app/dashboard/dist
 
 ## 운영 연결
 
-통합 실행은 프로젝트 루트의 `docker-compose.yml`과 실제 환경에 맞게 준비한 `.env`를 사용한다. 앱 내부 스케줄러가 매일 03:00 KST에 S3 이미지를 백업하고, 이어서 운영 DB를 증분 동기화한 뒤 로컬 이미지 연결과 대시보드를 갱신한다. 별도의 시간 단위 DB 동기화 작업은 없다. `PREFIXES`가 비어 있으면 전체 S3 객체를 백업한다.
+통합 실행은 프로젝트 루트의 `docker-compose.yml`과 실제 환경에 맞게 준비한 `.env`를 사용한다. 앱 내부 스케줄러가 매일 03:00 KST에 S3의 `shadow/` 이미지를 백업하고, 이어서 운영 DB를 증분 동기화한 뒤 로컬 이미지 연결과 대시보드를 갱신한다. 별도의 시간 단위 DB 동기화 작업은 없다.
 
 SQLite 파일, 이미지 ZIP, 다운로드 인덱스와 로그는 모두 `/data` volume에 저장된다. 집계 기준은 MySQL 세션 시간대(`SOURCE_DB_TIME_ZONE`, 기본 `+09:00`)가 적용된 `created_at`이다. 설정 동기화에는 `ais-kyc` V9의 여섯 문서 컬럼(`idcard`, `driver_license`, `passport`, `passport_overseas`, `alien`, `alien_back`)이 필요하다. 기존 로컬 SQLite에는 이 컬럼을 자동 추가한다.
 
@@ -77,7 +77,7 @@ SQLite 파일, 이미지 ZIP, 다운로드 인덱스와 로그는 모두 `/data`
 - OCR 불일치 필터에는 선택한 신분증의 필드만 `주민번호 앞자리 (jumin_no1)`처럼 표시하고, 모든 신분증 선택 시 전체 필드를 제공한다. 공통 주민등록증/운전면허증 그룹에는 면허 필드를 함께 제공하되 양쪽 응답에 모두 없는 면허 전용 필드는 해당 행의 완전 일치 필수 조건에서 제외한다. 운전면허증에서 `driver_type=false` 또는 `serial_mode=false`이고 해당 추가 필드가 양쪽 모두 없으면 그 필드를 완전 일치 필수 조건에서 제외한다. 한쪽이라도 값이 있으면 비교 대상으로 유지한다. 종류 변경으로 선택한 필드가 제외되면 전체로 초기화한다.
 - 고객사 설정 팝업은 여섯 신분증의 OFF/OCR/SSA/OCR+SSA를 표시한다. 주민등록증은 `idcard`, 운전면허증은 `driver_license`를 각각 표시한다. 문서 값 `NULL`은 OFF, `0`은 OCR, `1`은 SSA, `2`는 OCR+SSA다. 전체 `enabled=false`에서도 저장된 선택을 회색 칩으로 보여준다. 현재 설정으로 과거 결과를 추정하지 않으며 팝업은 조회 전용이다.
 - 날짜·고객사·신분증 필터는 상단 통계와 목록에 적용한다. 요청 결과·OCR 불일치·SSA 필터와 ID 검색은 목록에만 적용한다. 이미지로 복구한 행도 상단 통계에 포함한다.
-- 결과와 SSA 필터는 `shadow_results`에 저장된 값만 사용한다. 별도 백필 테이블의 출처·시도 이력은 표시하지 않는다. 저장된 `id_real`이 불리언이면 원래 OCR 오류와 관계없이 REAL/FAKE와 신뢰도를 표시한다. SSA 대상에 값이 없으면 판정 불가다.
+- 결과와 SSA 필터는 `shadow_results`에 저장된 값만 사용한다. 별도 백필 테이블의 출처·시도 이력은 표시하지 않는다. 저장된 `id_real`이 불리언이면 원래 OCR 오류와 관계없이 REAL/FAKE와 신뢰도를 표시한다. SSA 대상에 값이 없으면 판정 불가다. 외국인등록증 뒷면은 SSA 미지원이므로 목록·상세의 eKYC/Shadow SSA 판정은 모두 `미지원`, 신뢰도는 `—`로 표시한다. 원래 실행 작업과 OCR 성공·실패 및 결과는 유지한다.
 - SSA 필터의 eKYC만 REAL/Shadow만 REAL은 반대쪽이 FAKE 또는 판정 불가인 행을 포함하고 둘 다 REAL은 제외한다. 판정 불일치 전체는 REAL/FAKE/판정 불가 중 양쪽 결과가 다른 행을 포함한다.
 - 요청 오류 기록은 성공·실패 표시에 반영하며, OCR+SSA 통합 요청의 오류 코드·메시지는 OCR 영역에 표시한다. 별도 SSA 백필 이력의 메시지는 표시하지 않는다. 요청 실패 영역은 `shadow_raw_body` 원문을 우선 표시한다. JSON 오류 응답은 정의된 오류 코드·detail/message를 표시하고 HTTP 상태는 생략한다. 응답 정보가 없으면 `오류 코드 없음 · 예외 종류`로 표시하며 stage는 생략한다. 두 출처를 동시에 표시하지 않는다. SSA 아래 별도 수집 오류 섹션은 제공하지 않는다.
 - SSA 백필 성공 응답의 OCR 필드는 기존 빈 필드만 같은 결과 JSON에 채운다. 같은 transaction/attempt의 재동기화 시 원본에서 누락된 OCR 필드는 로컬 값을 유지한다. 별도 OCR 백필 테이블은 생성하지 않는다.
@@ -88,9 +88,9 @@ SQLite 파일, 이미지 ZIP, 다운로드 인덱스와 로그는 모두 `/data`
 
 ## 백업된 암호화 이미지 보기와 다운로드
 
-`server.py`는 대시보드와 이미지 API를 함께 제공한다. DB 동기화와 이미지 백업 후 `transaction_id`와 `attempt_id`가 파일명과 모두 일치하는 로컬 이미지 위치를 SQLite `shadow_results.local_image_path`에 저장한다. Shadow 이미지가 없을 때는 transaction의 결과와 `id_crop`이 각각 하나인 경우에만 crop을 대체 연결하며, attempt를 특정할 수 없는 다중 요청 transaction은 제외한다. 이미지 위치가 있는 결과만 집계와 비교 목록에 표시하며, 상세 보기를 열면 복호화한 이미지가 바로 나온다. 파일이 사라지면 다음 재검사에서 연결값을 비우고 해당 결과를 제외한다. `이미지 다운로드`는 같은 복호화 결과를 파일로 내려받는다. 서버는 `images/backup.py`가 만든 ZIP 또는 날짜별 폴더에서 암호화 객체를 찾고 메모리에서만 복호화한다. 복호화 파일은 디스크에 저장하지 않는다.
+`server.py`는 대시보드와 이미지 API를 함께 제공한다. DB 동기화와 이미지 백업 후 `transaction_id`와 `attempt_id`가 파일명과 모두 일치하는 로컬 이미지 위치를 SQLite `shadow_results.local_image_path`에 저장한다. Shadow 이미지가 없으면 같은 고객사와 transaction에 결과가 한 건, 백업된 `id_card` 객체가 한 개일 때 상세 화면에 `신분증 제출 이미지`로 표시한다. 재호출에 쓰는 `local_image_path`는 Shadow 입력 이미지의 위치를 기록한다. 집계와 비교 목록에는 SQLite에 저장된 모든 결과를 표시한다. 파일이 사라지면 다음 재검사에서 연결값을 비우고 상세 화면에 `이미지 없음`을 표시한다. 연결된 사진은 `이미지 다운로드`로 내려받을 수 있다. 서버는 `images/backup.py`가 만든 ZIP 또는 날짜별 폴더에서 암호화 객체를 찾고 메모리에서만 복호화한다.
 
-통합 앱의 새 백업 경로는 `/data/images`이며 Docker bind mount 기준 서버의 `${DATA_DIR:-./data}/images`다. 기존 `${LEGACY_IMAGE_DIR:-./download}`도 읽기 전용으로 함께 재귀 검색한다. 기본 ZIP 안에서는 `customer_id/transaction_id/shadow_{object basename}.enc` 경로를 찾고, 구버전 백업이 만든 `customer_id/unknown/shadow_{object basename}.enc`도 함께 찾는다. 하위 폴더의 ZIP과 ZIP 내부에 별도 상위 폴더가 붙은 경우에는 마지막 `customer_id/transaction_id(or unknown)/file` 경로로 대조한다. `--no-archive`로 저장한 날짜별 폴더도 검색한다. 백업 색인은 앱 시작 시 한 번 만들고, 이후에는 매일 03:00 통합 작업 또는 `--refresh-once` 수동 통합 작업에서 이미지 백업·DB 동기화와 함께 갱신한다. 대시보드 조회와 이미지 열기 요청은 백업 폴더를 다시 검색하지 않는다.
+통합 앱의 새 백업 경로는 `/data/images`이며 Docker bind mount 기준 서버의 `${DATA_DIR:-./data}/images`다. 기존 `${LEGACY_IMAGE_DIR:-./download}`도 읽기 전용으로 함께 재귀 검색한다. 기본 ZIP 안에서는 `customer_id/transaction_id/shadow_{object basename}.enc` 경로를 찾고, 구버전 백업이 만든 `customer_id/unknown/shadow_{object basename}.enc`도 함께 찾는다. 하위 폴더의 ZIP과 ZIP 내부에 별도 상위 폴더가 붙은 경우에는 마지막 `customer_id/transaction_id(or unknown)/file` 경로로 대조한다. `--no-archive`로 저장한 날짜별 폴더도 검색한다. 백업 색인은 `/data/image-index.sqlite3`에 영구 저장하며, 앱 시작 시와 매일 03:00 통합 작업 또는 `--refresh-once` 실행 시 신규·변경 파일만 다시 색인하고 삭제된 파일은 색인에서 제거한다. 대시보드 조회와 이미지 열기 요청은 백업 폴더를 다시 검색하지 않는다. 서버는 모든 결과를 한 행씩 변환해 임시 SQLite 조회 스냅샷을 생성한다. 완성된 스냅샷의 목록·통계용 인덱스를 조회하며, 상세 결과는 압축 저장한다. 초기 HTML에는 전체 결과를 포함하지 않고 `/api/dashboard`가 선택한 범위 전체의 통계 및 50/100/200건씩의 목록을 반환한다. `/api/dashboard/detail/{id}`는 상세 보기로 선택한 결과 한 건을 반환한다. 기존 날짜·고객사·신분증 범위는 통계·목록에 모두 적용되며 목록 전용 필터, 정렬, 요청 ID 검색도 유지된다. 조회 응답은 같은 공개 스냅샷에 속하고, 갱신 전의 목록에서 상세를 요청하면 새 목록 조회가 안내된다. CSV 단일 HTML 생성은 기존과 같이 오프라인 분석에 사용할 수 있다.
 
 `.env`에 다음 값을 설정한다.
 

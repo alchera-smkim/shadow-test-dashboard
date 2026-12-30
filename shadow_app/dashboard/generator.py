@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable, Iterator, TextIO
 from urllib.parse import urlsplit, urlunsplit
 
 if __package__ in (None, ""):
@@ -226,8 +229,13 @@ def provider_calls(value) -> list[dict]:
     return calls
 
 
-def records_from_rows(rows) -> list[dict]:
-    records: list[dict] = []
+def provider_host(call) -> str | None:
+    """Use only the recorded destination, with the common company suffix hidden."""
+    host = urlsplit(call.get('endpoint') or '').hostname if call else None
+    return host.removesuffix('.useb.co.kr') if host else None
+
+
+def iter_records_from_rows(rows) -> Iterator[dict]:
     for source in rows:
         row = {column: as_text(source[column]) for column in COLUMNS}
         row["customer_name"] = as_text(source.get("customer_name", ""))
@@ -332,7 +340,7 @@ def records_from_rows(rows) -> list[dict]:
                 comparison.update(comparable=False, matched=False, mismatched=False)
 
         s3_key = row["s3_image_url"]
-        records.append({
+        yield {
             "id": row["id"],
             "resultSource": "image_backfill" if row["id"].startswith("image-backfill:") else "collected",
             "attempt": row["attempt_id"],
@@ -351,6 +359,8 @@ def records_from_rows(rows) -> list[dict]:
             "referencePhase": reference["phase"] if reference else None,
             "ekycProvider": reference["provider"] if reference else None,
             "shadowProvider": shadow_call["provider"] if shadow_call else None,
+            "ekycProviderHost": provider_host(reference),
+            "shadowProviderHost": provider_host(shadow_call),
             "documentSource": doc_source, "fieldKeys": field_keys,
             "failureDetails": failures,
             "created": created,
@@ -375,12 +385,14 @@ def records_from_rows(rows) -> list[dict]:
             if isinstance(shadow_data.get("auto_confirm"), bool) else None,
             "ssaConfidenceEkyc": first_value(ekyc_data, *SSA_CONFIDENCE_KEYS),
             "ssaConfidenceShadow": first_value(shadow_data, *SSA_CONFIDENCE_KEYS),
-        })
-    return records
+        }
 
 
-def read_rows(path: Path) -> list[dict]:
-    rows: list[dict] = []
+def records_from_rows(rows) -> list[dict]:
+    return list(iter_records_from_rows(rows))
+
+
+def iter_csv_rows(path: Path) -> Iterator[dict]:
     with path.open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.reader(stream)
         header: tuple[str, ...] | None = None
@@ -396,21 +408,43 @@ def read_rows(path: Path) -> list[dict]:
                     f"line {line_number}: expected {len(COLUMNS)} or {len(OPTIONAL_COLUMNS)} columns, "
                     f"got {len(values)}"
                 )
-            rows.append(dict(zip(columns, values)))
-    return records_from_rows(rows)
+            yield dict(zip(columns, values))
 
 
-def render(records: list[dict]) -> str:
-    payload = json.dumps(records, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+def read_rows(path: Path) -> list[dict]:
+    return records_from_rows(iter_csv_rows(path))
+
+
+def write_dashboard(records: Iterable[dict], output: TextIO, *, server_mode: bool = False) -> int:
+    """Write the dashboard incrementally, serializing one result at a time."""
     field_meta = json.dumps(
         [{"key": key, "label": label} for key, label, *_ in FIELDS],
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    return (TEMPLATE.replace("__DATA__", payload).replace("__FIELDS__", field_meta)
-            .replace("__DOCUMENTS__", json.dumps(REQUEST_DOCUMENT_LABELS, ensure_ascii=False))
-            .replace("__CONFIG_DOCUMENTS__", json.dumps(DOCUMENTS, ensure_ascii=False))
-            .replace("__FIELD_PROFILES__", json.dumps(FIELD_PROFILES, ensure_ascii=False)))
+    template = (TEMPLATE.replace("__FIELDS__", field_meta)
+                .replace("__DOCUMENTS__", json.dumps(REQUEST_DOCUMENT_LABELS, ensure_ascii=False))
+                .replace("__CONFIG_DOCUMENTS__", json.dumps(DOCUMENTS, ensure_ascii=False))
+                .replace("__FIELD_PROFILES__", json.dumps(FIELD_PROFILES, ensure_ascii=False))
+                .replace("__SERVER_MODE__", "true" if server_mode else "false"))
+    before, after = template.split("__DATA__", 1)
+    output.write(before)
+    output.write("[")
+    count = 0
+    for record in (() if server_mode else records):
+        if count:
+            output.write(",")
+        output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
+        count += 1
+    output.write("]")
+    output.write(after)
+    return count
+
+
+def render(records: Iterable[dict], *, server_mode: bool = False) -> str:
+    output = io.StringIO()
+    write_dashboard(records, output, server_mode=server_mode)
+    return output.getvalue()
 
 
 def main() -> None:
@@ -418,10 +452,16 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path, help="12-column CSV export")
     parser.add_argument("--output", default=Path("shadow_app/dashboard/dist/index.html"), type=Path)
     args = parser.parse_args()
-    records = read_rows(args.input)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(render(records), encoding="utf-8")
-    print(f"generated {args.output} from {len(records)} rows")
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent, delete=False)
+    temporary_path = Path(output.name)
+    try:
+        with output:
+            count = write_dashboard(iter_records_from_rows(iter_csv_rows(args.input)), output)
+        temporary_path.replace(args.output)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    print(f"generated {args.output} from {count} rows")
 
 
 TEMPLATE = r'''<!doctype html>
@@ -494,7 +534,7 @@ TEMPLATE = r'''<!doctype html>
 <dialog id="fieldStatsDialog"><div class="dialog-head"><div><h2>OCR 필드 완전 일치율</h2><div class="hint">양쪽 값이 모두 있는 행만 대상 · 대소문자와 공백 정규화 후 한 글자라도 다르면 불일치</div></div><button class="close-btn" id="fieldStatsClose" type="button">닫기</button></div><div class="dialog-body"><div class="table-scroll"><table><thead><tr><th>필드</th><th class="center">양쪽 값 존재 건수</th><th class="center">완전 일치 건수</th><th>완전 일치율</th></tr></thead><tbody id="fields"></tbody></table></div></div></dialog>
 <dialog id="configDialog"><div class="dialog-head"><h2>고객사별 Shadow Test 설정</h2><button class="close-btn" id="configClose" type="button">닫기</button></div><div class="dialog-body"><p class="hint">운영 DB에서 동기화한 현재 설정입니다. 현재 설정은 과거 요청의 집계에 적용하지 않습니다.</p><div class="dialog-table"><table class="config-table"><thead><tr><th>고객사</th><th>주민등록증</th><th>운전면허증</th><th>국내여권</th><th>해외여권</th><th>외국인 앞면</th><th>외국인 뒷면</th><th>변경 시각</th></tr></thead><tbody id="configRows"></tbody></table></div></div></dialog>
 <script>
-const DATA=__DATA__; const FIELD_META=__FIELDS__; const DOCUMENT_META=__DOCUMENTS__; const CONFIG_DOCUMENT_META=__CONFIG_DOCUMENTS__; const FIELD_PROFILES=__FIELD_PROFILES__;
+const DATA=__DATA__; const FIELD_META=__FIELDS__; const DOCUMENT_META=__DOCUMENTS__; const CONFIG_DOCUMENT_META=__CONFIG_DOCUMENTS__; const FIELD_PROFILES=__FIELD_PROFILES__; const SERVER_MODE=__SERVER_MODE__;
 const $=id=>document.getElementById(id); const pct=(n,d)=>d?`${(n/d*100).toFixed(1)}%`:'—';
 const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function characterDiff(leftValue,rightValue){
@@ -531,7 +571,20 @@ const percentile=(a,p)=>{if(!a.length)return null;const b=[...a].sort((x,y)=>x-y
 const customerLabel=r=>r.customerName?`${r.customer} - ${r.customerName}`:r.customer;
 function updateThemeButton(){const light=document.documentElement.dataset.theme==='light';$('themeIcon').textContent=light?'☾':'☀';$('themeLabel').textContent=light?'다크 모드':'라이트 모드'}
 function toggleTheme(){const next=document.documentElement.dataset.theme==='light'?'dark':'light';document.documentElement.dataset.theme=next;try{localStorage.setItem('shadow-theme',next)}catch(e){}updateThemeButton()}
-const visibleData=DATA.filter(r=>r.imageAvailable!==false),days=[...new Set(visibleData.map(r=>r.day).filter(d=>d&&d!=='unknown'))].sort();if(days.length){$('dateFrom').min=days[0];$('dateFrom').max=days.at(-1);$('dateTo').min=days[0];$('dateTo').max=days.at(-1);$('dateFrom').value=days[0];$('dateTo').value=days.at(-1)}const customers=[...new Map(visibleData.map(r=>[r.customer,customerLabel(r)])).entries()].sort((a,b)=>a[0].localeCompare(b[0],undefined,{numeric:true}));$('customer').innerHTML='<option value="">전체 고객사</option>'+customers.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
+let days=[...new Set(DATA.map(r=>r.day).filter(d=>d&&d!=='unknown'))].sort();
+let remoteDocumentFields={},remoteGeneration=null;
+function setCustomerOptions(customers,selected=''){
+ $('customer').innerHTML='<option value="">전체 고객사</option>'+customers.map(([id,label])=>'<option value="'+esc(id)+'">'+esc(label)+'</option>').join('');
+ $('customer').value=selected;
+}
+if(days.length){
+ $('dateFrom').min=days[0];$('dateFrom').max=days.at(-1);
+ $('dateTo').min=days[0];$('dateTo').max=days.at(-1);
+ $('dateFrom').value=days[0];$('dateTo').value=days.at(-1);
+}
+const customers=[...new Map(DATA.map(r=>[r.customer,customerLabel(r)])).entries()].sort((a,b)=>a[0].localeCompare(b[0],undefined,{numeric:true}));
+setCustomerOptions(customers);
+
 const operationLabel=op=>({OCR:'OCR',SSA:'SSA만',OCR_SSA:'OCR + SSA',UNKNOWN:'작업 미상'}[op]||'작업 미상');
 const hasOcr=r=>['OCR','OCR_SSA'].includes(r.operation),hasSsa=r=>['SSA','OCR_SSA'].includes(r.operation);
 const rowFields=r=>FIELD_META.filter(f=>r.fieldKeys.includes(f.key));
@@ -539,23 +592,59 @@ const timeLabel=v=>typeof v==='number'?`${v.toLocaleString()} ms`:'—';
 $('documentFilter').innerHTML='<option value="">모든 신분증</option>'+Object.entries(DOCUMENT_META).filter(([,label])=>label).map(([key,label])=>`<option value="${key}">${label}</option>`).join('');
 function refreshOcrFields(){
  const doc=$('documentFilter').value,previous=$('ocrFieldFilter').value;
- const keys=new Set([...(FIELD_PROFILES[doc]||[]),...visibleData.filter(r=>r.document===doc).flatMap(r=>r.fieldKeys)]);
+ const keys=new Set([...(FIELD_PROFILES[doc]||[]),...(SERVER_MODE?(remoteDocumentFields[doc]||[]):DATA.filter(r=>r.document===doc).flatMap(r=>r.fieldKeys))]);
  const fields=FIELD_META.filter(f=>!doc||keys.has(f.key));
  $('ocrFieldFilter').innerHTML='<option value="none">전체</option><option value="any">하나 이상 불일치</option>'+fields.map(f=>`<option value="${f.key}">${esc(f.label)} (${esc(f.key)})</option>`).join('');
  $('ocrFieldFilter').value=['none','any',...fields.map(f=>f.key)].includes(previous)?previous:'none';
 }
 refreshOcrFields();
 function validateDateRange(){const from=$('dateFrom'),to=$('dateTo'),first=days[0]||'',last=days.at(-1)||'';from.min=first;from.max=to.value||last;to.min=from.value||first;to.max=last;let message='';if(days.length&&(!from.value||!to.value))message='시작 날짜와 종료 날짜를 모두 선택해 주세요.';else if(from.value&&to.value&&from.value>to.value)message='시작 날짜는 종료 날짜보다 늦을 수 없습니다.';from.setCustomValidity(message);to.setCustomValidity(message);$('dateError').textContent=message;$('dateError').hidden=!message;return !message}
-function filtered(){const from=$('dateFrom').value,to=$('dateTo').value;return visibleData.filter(r=>(!from||r.day>=from)&&(!to||r.day<=to)&&(!$('customer').value||r.customer===$('customer').value)&&(!$('documentFilter').value||r.document===$('documentFilter').value))}
-function render(){if(!validateDateRange())return;const cases=filtered(),rows=cases,n=rows.length,both=rows.filter(r=>r.ekycState==='success'&&r.shadowState==='success').length,diff=rows.filter(r=>['success','failure'].includes(r.ekycState)&&['success','failure'].includes(r.shadowState)&&r.ekycState!==r.shadowState).length;
- $('bothSuccess').textContent=pct(both,n);$('outcomeDiff').textContent=diff.toLocaleString();
- const complete=rows.filter(r=>hasOcr(r)&&rowFields(r).length&&rowFields(r).every(f=>r.fields[f.key]?.comparable)),all=complete.filter(r=>rowFields(r).every(f=>r.fields[f.key].matched)).length;
- $('allMatch').textContent=pct(all,complete.length);$('allMatchBase').textContent=`비교 가능 ${complete.length.toLocaleString()}건 / OCR 선택 ${rows.filter(hasOcr).length.toLocaleString()}건`;
- const measured=(p)=>rows.map(r=>r[p]).filter(v=>typeof v==='number'),ep95=percentile(measured('ekycMs'),.95),sp95=percentile(measured('shadowMs'),.95);
- $('shadowP95').textContent=timeLabel(sp95);$('latencyDelta').textContent=sp95!==null&&ep95!==null?`eKYC 비교 결과 대비 ${sp95-ep95>=0?'+':''}${(sp95-ep95).toLocaleString()} ms · 측정 ${measured('shadowMs').length}건`:'측정 데이터 없음';
- renderFields(rows);renderMatrix(rows);renderCases(cases)}
-function renderFields(rows){$('fields').innerHTML=FIELD_META.filter(f=>rows.some(r=>hasOcr(r)&&r.fieldKeys.includes(f.key))).map(f=>{const c=rows.filter(r=>hasOcr(r)&&r.fields[f.key]?.comparable),m=c.filter(r=>r.fields[f.key].matched).length,rate=c.length?m/c.length*100:0;return `<tr><td>${f.label}</td><td class="center">${c.length.toLocaleString()}</td><td class="center">${m.toLocaleString()}</td><td><div class="meter" title="${rate.toFixed(1)}%"><span style="width:${rate}%"></span></div><small>${c.length?rate.toFixed(1)+'%':'—'}</small></td></tr>`}).join('')||'<tr><td colspan="4">OCR 비교 대상이 없습니다.</td></tr>'}
-function renderMatrix(rows){const cells=[['eKYC · Shadow 모두 성공',r=>r.ekycState==='success'&&r.shadowState==='success'],['eKYC만 성공',r=>r.ekycState==='success'&&r.shadowState==='failure'],['Shadow만 성공',r=>r.ekycState==='failure'&&r.shadowState==='success'],['eKYC · Shadow 모두 실패',r=>r.ekycState==='failure'&&r.shadowState==='failure']];$('matrix').innerHTML=cells.map(([label,matches])=>{const n=rows.filter(matches).length;return `<div><b>${n.toLocaleString()}</b><small>${label}</small></div>`}).join('')}
+function filtered(){const from=$('dateFrom').value,to=$('dateTo').value;return DATA.filter(r=>(!from||r.day>=from)&&(!to||r.day<=to)&&(!$('customer').value||r.customer===$('customer').value)&&(!$('documentFilter').value||r.document===$('documentFilter').value))}
+function collectStats(rows){
+ const complete=rows.filter(r=>hasOcr(r)&&rowFields(r).length&&rowFields(r).every(f=>r.fields[f.key]?.comparable));
+ const all=complete.filter(r=>rowFields(r).every(f=>r.fields[f.key].matched)).length;
+ const measured=p=>rows.map(r=>r[p]).filter(v=>typeof v==='number');
+ const ek=measured('ekycMs'),sh=measured('shadowMs');
+ const matrix=[
+  rows.filter(r=>r.ekycState==='success'&&r.shadowState==='success').length,
+  rows.filter(r=>r.ekycState==='success'&&r.shadowState==='failure').length,
+  rows.filter(r=>r.ekycState==='failure'&&r.shadowState==='success').length,
+  rows.filter(r=>r.ekycState==='failure'&&r.shadowState==='failure').length
+ ];
+ const fields=FIELD_META.filter(f=>rows.some(r=>hasOcr(r)&&r.fieldKeys.includes(f.key))).map(f=>{
+  const c=rows.filter(r=>hasOcr(r)&&r.fields[f.key]?.comparable);
+  return {key:f.key,comparable:c.length,matched:c.filter(r=>r.fields[f.key].matched).length};
+ });
+ return {total:rows.length,matrix,outcome_diff:matrix[1]+matrix[2],ocr_selected:rows.filter(hasOcr).length,
+  complete:complete.length,all_match:all,ekyc_p95:percentile(ek,.95),shadow_p95:percentile(sh,.95),
+  shadow_measured:sh.length,fields};
+}
+function renderStats(stats){
+ $('bothSuccess').textContent=pct(stats.matrix[0],stats.total);
+ $('outcomeDiff').textContent=stats.outcome_diff.toLocaleString();
+ $('allMatch').textContent=pct(stats.all_match,stats.complete);
+ $('allMatchBase').textContent='비교 가능 '+stats.complete.toLocaleString()+'건 / OCR 선택 '+stats.ocr_selected.toLocaleString()+'건';
+ const ep95=stats.ekyc_p95,sp95=stats.shadow_p95;
+ $('shadowP95').textContent=timeLabel(sp95);
+ $('latencyDelta').textContent=sp95!==null&&ep95!==null?'eKYC 비교 결과 대비 '+(sp95-ep95>=0?'+':'')+(sp95-ep95).toLocaleString()+' ms · 측정 '+stats.shadow_measured+'건':'측정 데이터 없음';
+ const labels=['eKYC · Shadow 모두 성공','eKYC만 성공','Shadow만 성공','eKYC · Shadow 모두 실패'];
+ $('matrix').innerHTML=stats.matrix.map((count,index)=>'<div><b>'+count.toLocaleString()+'</b><small>'+labels[index]+'</small></div>').join('');
+ $('fields').innerHTML=stats.fields.map(f=>{
+  const label=FIELD_META.find(meta=>meta.key===f.key).label;
+  const rate=f.comparable?f.matched/f.comparable*100:0;
+  return '<tr><td>'+esc(label)+'</td><td class="center">'+f.comparable.toLocaleString()+'</td><td class="center">'+f.matched.toLocaleString()+
+   '</td><td><div class="meter" title="'+rate.toFixed(1)+'%"><span style="width:'+rate+'%"></span></div><small>'+
+   (f.comparable?rate.toFixed(1)+'%':'—')+'</small></td></tr>';
+ }).join('')||'<tr><td colspan="4">OCR 비교 대상이 없습니다.</td></tr>';
+}
+function render(){
+ if(!validateDateRange())return;
+ if(SERVER_MODE)return requestRemotePage();
+ const rows=filtered();
+ renderStats(collectStats(rows));
+ renderCases(rows);
+}
+
 const ssaLabel=value=>value===true?'REAL':value===false?'FAKE':'—';
 const ssaChip=value=>typeof value==='boolean'?`<span class="status ${value?'good':'bad'}">${ssaLabel(value)}</span>`:'—';
 const providerState=(r,p)=>p==='quram'?r.ekycState:r.shadowState;
@@ -582,20 +671,111 @@ function requestErrorDetail(r,p,section){
   return `<div class="request-error"><small>${esc(e.title)}</small>${body}</div>`;
  }).join('');
 }
-const ssaProviderChip=(r,p)=>typeof ssaValue(r,p)==='boolean'?ssaChip(ssaValue(r,p)):hasSsaResult(r)?'<span class="status warn">판정 불가</span>':'<span class="status">'+(r.operation==='UNKNOWN'?'작업 미상':'미선택')+'</span>';
+const ssaProviderChip=(r,p)=>r.document==='alien_back'?'<span class="status">미지원</span>':typeof ssaValue(r,p)==='boolean'?ssaChip(ssaValue(r,p)):hasSsaResult(r)?'<span class="status warn">판정 불가</span>':'<span class="status">'+(r.operation==='UNKNOWN'?'작업 미상':'미선택')+'</span>';
 const ssaCell=r=>`${ssaProviderChip(r,'quram')} / ${ssaProviderChip(r,'shadow')}`;
 function ssaBackfillDetail(r){
  const cards=[['quram','eKYC',r.ssaEkyc,r.ssaConfidenceEkyc],['shadow','Shadow',r.ssaShadow,r.ssaConfidenceShadow]].map(([p,label,value,confidence])=>{
-  const available=typeof value==='boolean';
-  return `<article class="ssa-result-card"><header><h3 class="result-heading">${label} ${providerName(p==='quram'?r.ekycProvider:r.shadowProvider)}</h3></header><div class="ssa-verdict">${ssaProviderChip(r,p)}<div class="ssa-confidence"><small>id_confidence(신뢰도)</small><strong>${available?esc(confidence??'—'):'—'}</strong></div></div>${requestErrorDetail(r,p,'ssa')}</article>`;
+  const available=r.document!=='alien_back'&&typeof value==='boolean';
+  return `<article class="ssa-result-card"><header><h3 class="result-heading">${label} ${providerName(p==='quram'?r.ekycProvider:r.shadowProvider,p==='quram'?r.ekycProviderHost:r.shadowProviderHost)}</h3></header><div class="ssa-verdict">${ssaProviderChip(r,p)}<div class="ssa-confidence"><small>id_confidence(신뢰도)</small><strong>${available?esc(confidence??'—'):'—'}</strong></div></div>${requestErrorDetail(r,p,'ssa')}</article>`;
  }).join('');
  return `<section class="ssa-detail"><h2>SSA 결과</h2><div class="ssa-result-grid">${cards}</div></section>`;
 }
 const outcomeClass=r=>r.ekycState==='unknown'||r.shadowState==='unknown'?'warn':r.ekycState==='success'&&r.shadowState==='success'?'good':r.ekycState==='failure'&&r.shadowState==='failure'?'warn':'bad';
 function caseMatches(r){const outcome=$('outcomeFilter').value,ocr=$('ocrFieldFilter').value,ssa=$('ssaFilter').value;const outcomeMatch=outcome==='all'||(outcome==='shadow_only'&&r.shadowState==='success'&&r.ekycState==='failure')||(outcome==='ekyc_only'&&r.ekycState==='success'&&r.shadowState==='failure')||(outcome==='both_failure'&&r.ekycState==='failure'&&r.shadowState==='failure');const ocrMatch=ocr==='none'||hasOcr(r)&&((ocr==='any'&&r.mismatches.some(k=>FIELD_META.some(f=>f.key===k)))||Boolean(r.fields[ocr]&&r.fields[ocr].mismatched));const ssaMatch=ssa==='none'||(hasSsaResult(r)&&((ssa==='unavailable'&&['quram','shadow'].some(p=>ssaUnavailable(r,p)||typeof (p==='quram'?r.ssaEkyc:r.ssaShadow)!=='boolean'))||(ssa==='mismatch'&&ssaVerdict(r,'quram')!==ssaVerdict(r,'shadow'))||(ssa==='ekyc_real'&&r.ssaEkyc===true&&!ssaUnavailable(r,'quram')&&(r.ssaShadow!==true||ssaUnavailable(r,'shadow')))||(ssa==='shadow_real'&&r.ssaShadow===true&&!ssaUnavailable(r,'shadow')&&(r.ssaEkyc!==true||ssaUnavailable(r,'quram')))||(ssa==='both_fake'&&ssaComparable(r)&&r.ssaEkyc===false&&r.ssaShadow===false)));const query=$('caseIdSearch').value.trim().toLowerCase(),idMatch=!query||[r.transaction,r.attempt].some(id=>String(id??'').toLowerCase().includes(query));return outcomeMatch&&ocrMatch&&ssaMatch&&idMatch}
 let casePage=1,casePageCount=1;
-$('caseIdSearch').addEventListener('input',()=>{casePage=1;if(validateDateRange())renderCases(filtered())});
-function renderCases(rows){const mismatchKeys=r=>r.mismatches.filter(k=>FIELD_META.some(f=>f.key===k)),source=rows.filter(caseMatches),direction=$('caseSort').value==='asc'?1:-1,sorted=[...source].sort((a,b)=>direction*(a.created.localeCompare(b.created)||String(a.id).localeCompare(String(b.id),undefined,{numeric:true}))),pageSize=Number($('casePageSize').value)||50;casePageCount=Math.max(1,Math.ceil(sorted.length/pageSize));casePage=Math.max(1,Math.min(casePage,casePageCount));const start=(casePage-1)*pageSize,cases=sorted.slice(start,start+pageSize);$('cases').innerHTML=cases.map(r=>`<tr><td>${esc(r.created.slice(5,16))}</td><td>${esc(customerLabel(r))}</td><td>${esc(r.documentLabel)}</td><td><span class="status ${outcomeClass(r)}">${esc(r.ekycState)} / ${esc(r.shadowState)}</span></td><td>${(hasOcr(r)?mismatchKeys(r):[]).map(k=>`<span class="pill">${esc(FIELD_META.find(f=>f.key===k).label)}</span>`).join('')||(hasOcr(r)?'—':r.operation==='UNKNOWN'?'작업 미상':'미선택')}</td><td>${ssaCell(r)}</td><td class="right">${r.ekycMs?.toLocaleString()??'—'} / ${r.shadowMs?.toLocaleString()??'—'}</td><td class="right"><button type="button" class="detail-btn" data-detail="${esc(r.id)}">상세 보기</button></td></tr>`).join('');$('caseRange').textContent=sorted.length?`전체 ${sorted.length.toLocaleString()}건 중 ${(start+1).toLocaleString()}–${(start+cases.length).toLocaleString()}건`:'전체 0건';$('casePageInfo').textContent=`${sorted.length?casePage:0} / ${sorted.length?casePageCount:0} 페이지`;['caseFirst','casePrev'].forEach(id=>$(id).disabled=!sorted.length||casePage===1);['caseNext','caseLast'].forEach(id=>$(id).disabled=!sorted.length||casePage===casePageCount);$('cases').scrollTop=0;$('empty').style.display=cases.length?'none':'block';document.querySelectorAll('[data-detail]').forEach(b=>b.addEventListener('click',()=>openDetail(b.dataset.detail)))}
+$('caseIdSearch').addEventListener('input',()=>{
+ casePage=1;
+ if(!validateDateRange())return;
+ if(SERVER_MODE)queueRemoteSearch();else renderCases(filtered());
+});
+function renderCases(rows){
+ if(SERVER_MODE)return requestRemotePage();
+ const source=rows.filter(caseMatches),direction=$('caseSort').value==='asc'?1:-1;
+ const sorted=[...source].sort((a,b)=>direction*(a.created.localeCompare(b.created)||String(a.id).localeCompare(String(b.id),undefined,{numeric:true})));
+ const pageSize=Number($('casePageSize').value)||50;
+ const page=Math.max(1,Math.min(casePage,Math.max(1,Math.ceil(sorted.length/pageSize))));
+ const start=(page-1)*pageSize;
+ drawCases(sorted.slice(start,start+pageSize),sorted.length,page,pageSize);
+}
+function drawCases(cases,total,page,pageSize){
+ casePageCount=Math.max(1,Math.ceil(total/pageSize));casePage=page;
+ const start=(page-1)*pageSize,mismatchKeys=r=>r.mismatches.filter(k=>FIELD_META.some(f=>f.key===k));
+ $('cases').innerHTML=cases.map(r=>`<tr><td>${esc(r.created.slice(5,16))}</td><td>${esc(customerLabel(r))}</td><td>${esc(r.documentLabel)}</td><td><span class="status ${outcomeClass(r)}">${esc(r.ekycState)} / ${esc(r.shadowState)}</span></td><td>${(hasOcr(r)?mismatchKeys(r):[]).map(k=>`<span class="pill">${esc(FIELD_META.find(f=>f.key===k).label)}</span>`).join('')||(hasOcr(r)?'—':r.operation==='UNKNOWN'?'작업 미상':'미선택')}</td><td>${ssaCell(r)}</td><td class="right">${r.ekycMs?.toLocaleString()??'—'} / ${r.shadowMs?.toLocaleString()??'—'}</td><td class="right"><button type="button" class="detail-btn" data-detail="${esc(r.id)}">상세 보기</button></td></tr>`).join('');$('caseRange').textContent=total?`전체 ${total.toLocaleString()}건 중 ${(start+1).toLocaleString()}–${(start+cases.length).toLocaleString()}건`:'전체 0건';$('casePageInfo').textContent=`${total?casePage:0} / ${total?casePageCount:0} 페이지`;['caseFirst','casePrev'].forEach(id=>$(id).disabled=!total||casePage===1);['caseNext','caseLast'].forEach(id=>$(id).disabled=!total||casePage===casePageCount);$('cases').scrollTop=0;$('empty').style.display=cases.length?'none':'block';document.querySelectorAll('[data-detail]').forEach(b=>b.addEventListener('click',()=>openDetail(b.dataset.detail)))}
+let queryRequestId=0,queryController=null,searchTimer=null;
+function setQueryLoading(){
+ $('caseRange').textContent='조회 중…';
+ $('cases').setAttribute('aria-busy','true');
+ ['caseFirst','casePrev','caseNext','caseLast'].forEach(id=>$(id).disabled=true);
+}
+function queueRemoteSearch(){
+ clearTimeout(searchTimer);
+ queryRequestId++;
+ if(queryController)queryController.abort();
+ setQueryLoading();
+ searchTimer=setTimeout(()=>requestRemotePage(),150);
+}
+function applyRemoteOptions(payload){
+ const initial=remoteGeneration===null,selected=$('customer').value,previousOcr=$('ocrFieldFilter').value;
+ remoteDocumentFields=payload.options.document_fields;
+ days=payload.options.days;
+ const options=payload.options.customers.slice();
+ if(selected&&!options.some(([id])=>id===selected))options.push([selected,selected]);
+ setCustomerOptions(options,selected);
+ if(initial){
+  $('dateFrom').value=payload.from;
+  $('dateTo').value=payload.to;
+ }
+ remoteGeneration=payload.generation;
+ refreshOcrFields();
+ validateDateRange();
+ return previousOcr!==$('ocrFieldFilter').value;
+}
+function showQueryError(){
+ if(remoteGeneration===null){
+  $('dataStatus').textContent='조회 실패';$('dataStatusTime').textContent='확인 필요';
+ }
+ $('cases').innerHTML='';
+ $('caseRange').textContent='조회 실패 · 필터를 다시 선택하거나 새로고침해 주세요.';
+ $('casePageInfo').textContent='—';
+ $('empty').style.display='none';
+ ['bothSuccess','allMatch','outcomeDiff','shadowP95'].forEach(id=>$(id).textContent='—');
+ $('allMatchBase').textContent='조회 실패';$('latencyDelta').textContent='조회 실패';
+ $('matrix').innerHTML='';$('fields').innerHTML='';
+}
+async function requestRemotePage(){
+ clearTimeout(searchTimer);searchTimer=null;
+ const request=++queryRequestId;
+ if(queryController)queryController.abort();
+ const controller=new AbortController();
+ queryController=controller;
+ setQueryLoading();
+ const params=new URLSearchParams({
+  customer:$('customer').value,document:$('documentFilter').value,outcome:$('outcomeFilter').value,
+  ocr:$('ocrFieldFilter').value,ssa:$('ssaFilter').value,search:$('caseIdSearch').value,
+  sort:$('caseSort').value,page:String(casePage),size:$('casePageSize').value
+ });
+ if(remoteGeneration!==null||$('dateFrom').value||$('dateTo').value){
+  params.set('from',$('dateFrom').value);params.set('to',$('dateTo').value);
+ }
+ try{
+  const response=await fetch('/api/dashboard?'+params.toString(),{cache:'no-store',signal:controller.signal});
+  if(!response.ok)throw new Error(String(response.status));
+  const data=await response.json();
+  if(request!==queryRequestId||controller.signal.aborted)return;
+  if(data.generation!==remoteGeneration&&applyRemoteOptions(data)){
+   casePage=1;
+   return requestRemotePage();
+  }
+  renderStats(data.stats);
+  drawCases(data.cases.rows,data.cases.total,data.cases.page,data.cases.size);
+  setDataStatus(data.options);
+ }catch(error){
+  if(request===queryRequestId&&!controller.signal.aborted)showQueryError();
+ }finally{
+  if(request===queryRequestId)$('cases').setAttribute('aria-busy','false');
+ }
+}
+
 function showConfigs(status){
  const configs=status.configs||[],labels={0:'OCR',1:'SSA',2:'OCR + SSA'};
  $('configRows').innerHTML=configs.length?configs.map(c=>{
@@ -608,22 +788,80 @@ function showConfigs(status){
  }).join(''):'<tr><td colspan="8">동기화된 설정이 없습니다.</td></tr>';
 }
 const compactTime=value=>value?value.slice(5,16):'';
-async function refreshSystemStatus(){try{const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw new Error(String(response.status));const status=await response.json();$('dataStatus').textContent=`전체 결과 ${Number(status.records||0).toLocaleString()}건`;$('dataStatusTime').textContent=status.newest_created_at?`최신 ${compactTime(status.newest_created_at)}`:'결과 데이터 없음';showConfigs(status)}catch(error){const newest=DATA.map(r=>r.created).filter(Boolean).sort().at(-1);$('dataStatus').textContent=`전체 결과 ${DATA.length.toLocaleString()}건`;$('dataStatusTime').textContent=newest?`최신 ${compactTime(newest)}`:'결과 데이터 없음';showConfigs({configs:[]})}}
+function setDataStatus(status){
+ $('dataStatus').textContent=`전체 결과 ${Number(status.records||0).toLocaleString()}건`;
+ $('dataStatusTime').textContent=status.newest_created_at?'최신 '+compactTime(status.newest_created_at):'결과 데이터 없음';
+}
+async function refreshSystemStatus(){
+ try{
+  const response=await fetch('/api/status',{cache:'no-store'});
+  if(!response.ok)throw new Error(String(response.status));
+  const status=await response.json();
+  if(!SERVER_MODE)setDataStatus(status);
+  showConfigs(status);
+ }catch(error){
+  if(!SERVER_MODE){
+   const newest=DATA.map(r=>r.created).filter(Boolean).sort().at(-1);
+   setDataStatus({records:DATA.length,newest_created_at:newest});
+  }
+  showConfigs({configs:[]});
+ }
+}
+
 const valueText=v=>Array.isArray(v)?v.map((item,i)=>`<span class="array-value">${i+1}. ${esc(item)}</span>`).join(''):esc(v);
 function fieldDiff(left,right){if(!Array.isArray(left)&&!Array.isArray(right))return characterDiff(left,right);const a=Array.isArray(left)?left:[],b=Array.isArray(right)?right:[],parts={ekyc:[],shadow:[]};for(let i=0;i<Math.max(a.length,b.length);i++){const diff=characterDiff(a[i],b[i]);for(const p of ['ekyc','shadow'])parts[p].push(`<span class="array-value">${i+1}. ${diff[p]}</span>`)}return {ekyc:parts.ekyc.join(''),shadow:parts.shadow.join('')}}
 function shadowAutoConfirmDetail(r){const value=r.shadowAutoConfirm;const label=typeof value==='boolean'?`auto_confirm=${value}`:'—';return `<section class="shadow-auto-confirm"><small>Shadow 자동 확정 여부</small><span>${label}</span></section>`}
 const providerLabel=value=>({USEB:'USEB',OCR_TRUST:'OCR Trust',CUSTOM:'사용자 지정',UNKNOWN:'공급자 미상'}[value]||value||'공급자 미수집');
-function providerName(value){
+function providerName(value,host){
  if(!value)return '';
  const tone={USEB:'provider-useb',OCR_TRUST:'provider-ocr-trust'}[value]||'provider-unknown';
- return `<span class="provider-name ${tone}">${esc(providerLabel(value))}</span>`;
+ return `<span class="provider-name ${tone}">${esc(providerLabel(value))}${host?'('+esc(host)+')':''}</span>`;
 }
+let detailRequestId=0,detailController=null;
 function openDetail(id){
- const r=DATA.find(x=>x.id===id);if(!r)return;
- const icon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h7l2 2h9v9.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5Z"/><path d="M3 7.5V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2.5"/></svg>';
-$('detailBody').innerHTML=`<div class="detail-image"><img src="/api/images/${encodeURIComponent(r.id)}" alt="Shadow 요청 이미지"><div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div></div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>신분증 종류</small><code>${esc(r.documentLabel)}</code></div><div><small>요청 경로</small><code>${esc(r.requestPath||'—')}</code></div><div><small>분류 기준</small><code>${esc(r.documentSource)}</code></div><div><small>실행 작업</small><code>${operationLabel(r.operation)}</code></div><div><small>attempt_id (요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div>${hasOcr(r)?`<section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small class="result-heading">eKYC 결과 ${providerName(r.ekycProvider)}</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small class="result-heading">Shadow 결과 ${providerName(r.shadowProvider)}</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}${shadowAutoConfirmDetail(r)}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${rowFields(r).map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?fieldDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:valueText(v.ekyc)}</td><td class="raw">${diff?diff.shadow:valueText(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}</tbody></table></div></section>`:`<div class="detail-section-note">${r.operation==='UNKNOWN'?'실행 작업 미상 · OCR 비교에서 제외':'OCR 미선택 · 응답의 OCR 필드는 집계에서 제외'}</div>`}${ssaBackfillDetail(r)}`;
- $('detailDialog').showModal()
+ if(SERVER_MODE)return loadRemoteDetail(id);
+ const r=DATA.find(x=>x.id===id);
+ if(r)renderDetail(r);
 }
+async function loadRemoteDetail(id){
+ const request=++detailRequestId;
+ if(detailController)detailController.abort();
+ const controller=new AbortController();detailController=controller;
+ const dialog=$('detailDialog');
+ $('detailBody').innerHTML='<p class="detail-section-note">상세 결과 조회 중…</p>';
+ if(!dialog.open)dialog.showModal();
+ let message='상세 결과를 조회하지 못했습니다. 다시 시도해 주세요.';
+ try{
+  const url='/api/dashboard/detail/'+encodeURIComponent(id)+'?generation='+encodeURIComponent(remoteGeneration||'');
+  const response=await fetch(url,{cache:'no-store',signal:controller.signal});
+  if(response.status===409){
+   message='데이터가 갱신되었습니다. 목록에서 다시 선택해 주세요.';
+   requestRemotePage();
+  }else if(response.status===404)message='요청 결과를 찾을 수 없습니다.';
+  if(!response.ok)throw new Error(String(response.status));
+  const row=await response.json();
+  if(request===detailRequestId&&!controller.signal.aborted&&dialog.open)renderDetail(row);
+ }catch(error){
+  if(request===detailRequestId&&!controller.signal.aborted&&dialog.open)
+   $('detailBody').innerHTML='<p class="detail-section-note">'+esc(message)+'</p>';
+ }
+}
+const missingDetailImage='<p class="detail-section-note">이미지 없음</p>';
+function renderDetail(r){
+ const icon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h7l2 2h9v9.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5Z"/><path d="M3 7.5V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v2.5"/></svg>';
+ const idCard=r.imageSource==='id_card';
+ const imageTitle=idCard?'신분증 제출 이미지':'Shadow 요청 이미지';
+ const imageCaption=idCard?'<p class="detail-section-note">신분증 제출 이미지</p>':'';
+ const image=r.imageAvailable===false?missingDetailImage:
+  `<img src="/api/images/${encodeURIComponent(r.id)}" alt="${imageTitle}">${imageCaption}<div class="image-actions"><a class="image-btn" href="/api/images/${encodeURIComponent(r.id)}?download=1">${icon}이미지 다운로드</a></div>`;
+ $('detailBody').innerHTML=`<div class="detail-image">${image}</div><div class="detail-meta"><div><small>생성 시각</small><code>${esc(r.created)}</code></div><div><small>고객사</small><code>${esc(customerLabel(r))}</code></div><div><small>신분증 종류</small><code>${esc(r.documentLabel)}</code></div><div><small>요청 경로</small><code>${esc(r.requestPath||'—')}</code></div><div><small>실행 작업</small><code>${operationLabel(r.operation)}</code></div><div><small>attempt_id (요청 시도별 ID)</small><code>${esc(r.attempt)}</code></div><div><small>transaction_id</small><code>${esc(r.transaction)}</code></div></div>${hasOcr(r)?`<section class="ocr-detail"><div class="ocr-heading"><h2>OCR 결과</h2>${r.mismatches.length?'<div class="diff-legend" aria-label="문자 차이 범례"><span><i class="diff-swatch ekyc" aria-hidden="true"></i>eKYC 차이</span><span><i class="diff-swatch shadow" aria-hidden="true"></i>Shadow 차이</span></div>':''}</div><div class="detail-meta"><div><small class="result-heading">eKYC 결과 ${providerName(r.ekycProvider,r.ekycProviderHost)}</small><code>${esc(r.ekycState)}</code>${requestErrorDetail(r,'quram','ocr')}</div><div><small class="result-heading">Shadow 결과 ${providerName(r.shadowProvider,r.shadowProviderHost)}</small><code>${esc(r.shadowState)}</code>${requestErrorDetail(r,'shadow','ocr')}${shadowAutoConfirmDetail(r)}</div></div><div class="dialog-table"><table class="detail-fields"><colgroup><col style="width:16%"><col style="width:34%"><col style="width:34%"><col style="width:16%"></colgroup><thead><tr><th>필드</th><th>eKYC</th><th>Shadow</th><th>판정</th></tr></thead><tbody>${rowFields(r).map(f=>{const c=r.fields[f.key],v=r.values[f.key],diff=c.mismatched?fieldDiff(v.ekyc,v.shadow):null;return `<tr class="${c.mismatched?'different':''}"><td>${esc(f.label)}</td><td class="raw">${diff?diff.ekyc:valueText(v.ekyc)}</td><td class="raw">${diff?diff.shadow:valueText(v.shadow)}</td><td>${c.mismatched?'<span class="status bad">불일치</span>':c.matched?'<span class="status good">일치</span>':'<span class="status">비교 불가</span>'}</td></tr>`}).join('')}</tbody></table></div></section>`:`<div class="detail-section-note">${r.operation==='UNKNOWN'?'실행 작업 미상 · OCR 비교에서 제외':'OCR 미선택 · 응답의 OCR 필드는 집계에서 제외'}</div>`}${ssaBackfillDetail(r)}`;
+ if(!$('detailDialog').open)$('detailDialog').showModal()
+}
+$('detailBody').addEventListener('error',event=>{
+ const image=event.target;
+ if(image.matches('.detail-image img'))image.parentElement.innerHTML=missingDetailImage;
+},true);
+if(SERVER_MODE)$('detailDialog').addEventListener('close',()=>{detailRequestId++;if(detailController)detailController.abort()});
 [['caseFirst',()=>1],['casePrev',()=>casePage-1],['caseNext',()=>casePage+1],['caseLast',()=>casePageCount]].forEach(([id,page])=>$(id).addEventListener('click',()=>{if(validateDateRange()){casePage=page();renderCases(filtered())}}));
 ['dateFrom','dateTo'].forEach(id=>$(id).addEventListener('change',e=>{if(validateDateRange()){casePage=1;render();}else e.target.reportValidity()}));['customer','outcomeFilter','ocrFieldFilter','ssaFilter','caseSort','casePageSize'].forEach(id=>$(id).addEventListener('change',()=>{casePage=1;render()}));$('documentFilter').addEventListener('change',()=>{refreshOcrFields();casePage=1;render()});$('themeToggle').addEventListener('click',toggleTheme);$('closeDialog').addEventListener('click',()=>$('detailDialog').close());$('detailDialog').addEventListener('click',e=>{if(e.target===$('detailDialog'))$('detailDialog').close()});$('fieldStatsBtn').addEventListener('click',()=>$('fieldStatsDialog').showModal());$('fieldStatsClose').addEventListener('click',()=>$('fieldStatsDialog').close());$('fieldStatsDialog').addEventListener('click',e=>{if(e.target===$('fieldStatsDialog'))$('fieldStatsDialog').close()});$('configBtn').addEventListener('click',()=>$('configDialog').showModal());$('configClose').addEventListener('click',()=>$('configDialog').close());$('configDialog').addEventListener('click',e=>{if(e.target===$('configDialog'))$('configDialog').close()});updateThemeButton();render();refreshSystemStatus();setInterval(refreshSystemStatus,30000);
 </script></body></html>'''

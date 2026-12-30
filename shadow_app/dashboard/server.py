@@ -10,9 +10,9 @@ import os
 import sys
 import threading
 import zipfile
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Iterable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,239 +24,111 @@ except ImportError as exc:
     raise SystemExit("requirements.txt 의 패키지를 먼저 설치하세요.") from exc
 
 from shadow_app.images.decrypt import decrypt_image  # noqa: E402
-from shadow_app.dashboard.generator import (  # noqa: E402
-    backup_member_for_s3_key,
-    backup_members_for_s3_key,
-    read_rows,
-    render,
-)
-
-
-MAX_ENCRYPTED_BYTES = 20 * 1024 * 1024
-
-
-@dataclass(frozen=True)
-class BackupLocation:
-    container: Path
-    member: str | None = None
-
-
-class BackupImageStore:
-    """Find encrypted S3 objects inside backup ZIPs or no-archive folders."""
-
-    def __init__(
-        self,
-        backup_dir: Path,
-        allowed_keys: set[str],
-        additional_dirs: tuple[Path, ...] = (),
-    ):
-        self.backup_dir = backup_dir.resolve()
-        self.backup_dirs = tuple(dict.fromkeys(
-            path.resolve() for path in (backup_dir, *additional_dirs)
-        ))
-        self.allowed_keys = allowed_keys
-        self._locations: dict[str, BackupLocation] = {}
-        self._crop_locations: dict[tuple[str, str], tuple[BackupLocation, ...]] = {}
-        self._lock = threading.Lock()
-        self.refresh(force=True)
-
-    @staticmethod
-    def backup_member_for(key: str) -> str | None:
-        return backup_member_for_s3_key(key)
-
-    def display_path(self, key: str) -> str:
-        with self._lock:
-            location = self._locations.get(key)
-        if location is not None:
-            if location.member is not None:
-                return f"{location.container} :: {location.member}"
-            return str(location.container)
-        member = self.backup_member_for(key)
-        if member is None:
-            return "백업 경로 확인 불가"
-        return f"{self.backup_dir}/{{백업 ZIP 또는 날짜 폴더}}/{member} (현재 미발견)"
-
-    def matched_path(self, key: str) -> str | None:
-        """Return the concrete local file/ZIP member locator when the object exists."""
-        with self._lock:
-            location = self._locations.get(key)
-        if location is None:
-            return None
-        if location.member is None:
-            return str(location.container)
-        return f"{location.container} :: {location.member}"
-
-    @staticmethod
-    def location_path(location: BackupLocation) -> str:
-        if location.member is None:
-            return str(location.container)
-        return f"{location.container} :: {location.member}"
-
-    @staticmethod
-    def crop_identity(member: str) -> tuple[str, str, str] | None:
-        """Return customer, transaction and object name for an id_crop backup member."""
-        base = member.replace("\\", "/").rsplit("/", 1)[-1]
-        if not base.startswith("id_crop_") or not base.endswith(".enc"):
-            return None
-        object_base = base[len("id_crop_"):-len(".enc")]
-        parts = object_base.split("_")
-        if len(parts) < 4 or not parts[0].isdigit():
-            return None
-        return parts[0], parts[2], base
-
-    def unique_crop_location(self, customer_id: str, transaction_id: str) -> BackupLocation | None:
-        """Return a crop only when the transaction has one unambiguous crop object."""
-        with self._lock:
-            locations = self._crop_locations.get((str(customer_id), str(transaction_id)), ())
-        return locations[0] if len(locations) == 1 else None
-
-    def location_for(self, key: str) -> BackupLocation | None:
-        with self._lock:
-            return self._locations.get(key)
-
-    def refresh(self, force: bool = False) -> None:
-        if not force:
-            return
-        with self._lock:
-            expected = {
-                member: key
-                for key in self.allowed_keys
-                for member in backup_members_for_s3_key(key)
-            }
-            found: dict[str, BackupLocation] = {}
-            crop_found: dict[tuple[str, str], dict[str, BackupLocation]] = {}
-            for backup_dir in self.backup_dirs:
-                if not backup_dir.is_dir():
-                    continue
-                # Legacy backups may have been moved under a dated/run folder.
-                for archive in sorted(backup_dir.rglob("*.zip"), reverse=True):
-                    try:
-                        with zipfile.ZipFile(archive) as zf:
-                            for member in zf.namelist():
-                                normalized_member = member.replace("\\", "/").strip("/")
-                                crop = self.crop_identity(normalized_member)
-                                if crop is not None:
-                                    customer_id, transaction_id, object_name = crop
-                                    crop_found.setdefault((customer_id, transaction_id), {}).setdefault(
-                                        object_name, BackupLocation(archive, member)
-                                    )
-                                key = expected.get(normalized_member)
-                                if key is None:
-                                    # Some extracted/repacked legacy ZIPs contain an
-                                    # extra wrapper directory. The meaningful backup
-                                    # path is always the final customer/transaction/file
-                                    # (or customer/unknown/file) triplet.
-                                    parts = normalized_member.split("/")
-                                    if len(parts) >= 3:
-                                        key = expected.get("/".join(parts[-3:]))
-                                if key and key not in found:
-                                    found[key] = BackupLocation(archive, member)
-                    except zipfile.BadZipFile:
-                        print(f"backup index skipped unreadable zip: {archive.name}", file=sys.stderr)
-
-                for encrypted_file in backup_dir.rglob("*.enc"):
-                    try:
-                        relative = encrypted_file.resolve().relative_to(backup_dir)
-                    except ValueError:
-                        continue
-                    if len(relative.parts) < 3:
-                        continue
-                    member = "/".join(relative.parts[-3:])
-                    crop = self.crop_identity(member)
-                    if crop is not None:
-                        customer_id, transaction_id, object_name = crop
-                        crop_found.setdefault((customer_id, transaction_id), {}).setdefault(
-                            object_name, BackupLocation(encrypted_file)
-                        )
-                    key = expected.get(member)
-                    if key and key not in found:
-                        found[key] = BackupLocation(encrypted_file)
-            self._locations = found
-            self._crop_locations = {
-                identity: tuple(objects.values())
-                for identity, objects in crop_found.items()
-            }
-            print(
-                f"backup image index: {len(found)}/{len(self.allowed_keys)} objects in "
-                f"{', '.join(map(str, self.backup_dirs))}",
-                file=sys.stderr,
-            )
-
-    def update_allowed_keys(self, allowed_keys: set[str]) -> None:
-        with self._lock:
-            changed = allowed_keys != self.allowed_keys
-            self.allowed_keys = allowed_keys
-        if changed:
-            self.refresh(force=True)
-
-    def read(self, key: str) -> bytes | None:
-        with self._lock:
-            location = self._locations.get(key)
-        if location is None:
-            return None
-        return self.read_location(location)
-
-    def read_location(self, location: BackupLocation) -> bytes:
-        if location.member is None:
-            if location.container.stat().st_size > MAX_ENCRYPTED_BYTES:
-                raise ValueError("암호화 이미지가 허용 크기를 초과했습니다.")
-            return location.container.read_bytes()
-        with zipfile.ZipFile(location.container) as zf:
-            info = zf.getinfo(location.member)
-            if info.file_size > MAX_ENCRYPTED_BYTES:
-                raise ValueError("암호화 이미지가 허용 크기를 초과했습니다.")
-            return zf.read(location.member)
-
-    def contains(self, key: str) -> bool:
-        with self._lock:
-            return key in self._locations
+from shadow_app.dashboard.generator import read_rows, render  # noqa: E402
+from shadow_app.dashboard.query import DashboardQueries, StaleSnapshot  # noqa: E402
+from shadow_app.dashboard.image_store import BackupImageStore, BackupLocation, MAX_ENCRYPTED_BYTES  # noqa: E402
 
 
 class DashboardRuntime:
     def __init__(
         self,
         backup_dir: Path,
-        records: list[dict] | None = None,
+        records: Iterable[dict] | None = None,
         status_provider=None,
         additional_backup_dirs: tuple[Path, ...] = (),
+        *,
+        index_path: Path | None = None,
     ):
         self._lock = threading.RLock()
-        self.dashboard = b""
-        self.image_keys: dict[str, str] = {}
+        self._reload_lock = threading.Lock()
+        self.dashboard = render([], server_mode=True).encode("utf-8")
+        self._queries: DashboardQueries | None = None
+        self.image_keys: dict[str, str | BackupLocation] = {}
         self.status_provider = status_provider or (lambda: {})
-        self.image_store = BackupImageStore(backup_dir, set(), additional_backup_dirs)
-        self.reload(records or [])
+        self.image_store = BackupImageStore(backup_dir, set(), additional_backup_dirs, index_path=index_path)
+        try:
+            self.reload(records if records is not None else [])
+        except BaseException:
+            self.image_store.close()
+            raise
 
-    def reload(
-        self,
-        records: list[dict],
-        image_references: dict[str, str | BackupLocation] | None = None,
-    ) -> None:
-        image_keys = image_references or {
-            row["id"]: row["s3Path"] for row in records if row["s3Path"]
-        }
-        self.image_store.update_allowed_keys({
-            reference for reference in image_keys.values()
-            if isinstance(reference, str)
-        })
+    def _records_with_images(
+        self, records: Iterable[dict], image_keys: dict[str, str | BackupLocation],
+    ):
         for row in records:
             reference = image_keys.get(row["id"])
             if isinstance(reference, BackupLocation):
-                row["backupPath"] = self.image_store.location_path(reference)
-                row["imageAvailable"] = True
+                location = reference
             elif reference:
-                row["backupPath"] = self.image_store.display_path(reference)
-                row["imageAvailable"] = self.image_store.contains(reference)
+                location = self.image_store.find_location(reference)
             else:
-                row["imageAvailable"] = False
-        dashboard = render(records).encode("utf-8")
+                location = None
+            row["imageSource"] = None
+            if location is not None:
+                row["backupPath"] = self.image_store.location_path(location)
+                member = location.member or location.container.name
+                name = member.replace("\\", "/").rsplit("/", 1)[-1]
+                row["imageSource"] = "id_card" if name.startswith("id_card_") else "shadow"
+            elif reference:
+                row["backupPath"] = self.image_store.missing_path(reference)
+            row["imageAvailable"] = location is not None
+            yield row
+
+    def reload(
+        self,
+        records: Iterable[dict],
+        image_references: dict[str, str | BackupLocation] | None = None,
+    ) -> None:
+        with self._reload_lock:
+            if image_references is None:
+                # Standalone callers supply records without a precomputed reference map.
+                if not isinstance(records, (list, tuple)):
+                    records = list(records)
+                image_keys = {
+                    row["id"]: row["s3Path"] for row in records
+                    if row["s3Path"] and not row["s3Path"].startswith("id_crop/")
+                }
+                if set(image_keys.values()) != self.image_store.allowed_keys:
+                    self.image_store.refresh(force=True)
+            else:
+                image_keys = image_references
+
+            allowed_keys = {reference for reference in image_keys.values() if isinstance(reference, str)}
+            queries = DashboardQueries(self._records_with_images(records, image_keys))
+            try:
+                with self._lock:
+                    self.image_store.update_allowed_keys(allowed_keys, refresh=False)
+                    previous = self._queries
+                    self._queries = queries
+                    self.image_keys = image_keys
+            except BaseException:
+                queries.close()
+                raise
+            # Requests hold strong references to their query snapshot until completion.
+            # The previous temporary database closes when the last reference is released.
+            del previous
+
+    def image_reference(self, row_id: str) -> str | BackupLocation | None:
         with self._lock:
-            self.image_keys = image_keys
-            self.dashboard = dashboard
+            return self.image_keys.get(row_id)
+
+    def query_snapshot(self) -> DashboardQueries:
+        with self._lock:
+            if self._queries is None:
+                raise RuntimeError("dashboard query snapshot is unavailable")
+            return self._queries
 
     def snapshot(self) -> tuple[bytes, dict[str, str | BackupLocation]]:
         with self._lock:
             return self.dashboard, dict(self.image_keys)
+
+    def close(self) -> None:
+        with self._reload_lock:
+            with self._lock:
+                previous = self._queries
+                self._queries = None
+            del previous
+            self.image_store.close()
 
 
 def detect_image(data: bytes) -> tuple[str, str]:
@@ -277,14 +149,67 @@ class DashboardHandler(BaseHTTPRequestHandler):
     image_store: BackupImageStore
     runtime: DashboardRuntime | None = None
 
-    def send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+    def send_content_headers(self, status: int, content_type: str, length: int) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+
+    def send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        try:
+            self.send_content_headers(status, content_type, len(body))
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # Changing a filter can cancel the previous read-only request.
+            pass
+
+    def send_dashboard(self) -> None:
+        dashboard = self.runtime.dashboard if self.runtime is not None else self.dashboard
+        self.send_bytes(200, "text/html; charset=utf-8", dashboard)
+
+    def send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_bytes(status, "application/json; charset=utf-8", body)
+
+    def serve_dashboard_query(self, parameters: dict[str, list[str]]) -> None:
+        try:
+            result = self.runtime.query_snapshot().query(parameters)
+        except ValueError:
+            self.send_json(400, {"error": "유효하지 않은 조회 조건입니다."})
+            return
+        except Exception as exc:
+            print(f"dashboard query failed: {type(exc).__name__}", file=sys.stderr)
+            self.send_json(500, {"error": "대시보드 조회 실패"})
+            return
+        self.send_json(200, result)
+
+    def serve_dashboard_detail(self, row_id: str, parameters: dict[str, list[str]]) -> None:
+        generation = parameters.get("generation", [None])[0]
+        try:
+            body = self.runtime.query_snapshot().detail(row_id, generation)
+        except StaleSnapshot:
+            self.send_json(409, {"error": "데이터가 갱신되었습니다. 목록을 다시 조회해 주세요."})
+            return
+        except Exception as exc:
+            print(f"dashboard detail failed: {type(exc).__name__}", file=sys.stderr)
+            self.send_json(500, {"error": "요청 상세 조회 실패"})
+            return
+        if body is None:
+            self.send_json(404, {"error": "요청 결과를 찾을 수 없습니다."})
+            return
+        self.send_bytes(200, "application/json; charset=utf-8", body)
+
+    def log_request(self, code="-", size="-") -> None:
+        if self.path.startswith("/api/dashboard"):
+            # The search parameter may contain transaction or attempt identifiers.
+            path = urlsplit(self.path).path
+            if path.startswith("/api/dashboard/detail/"):
+                path = "/api/dashboard/detail/<id>"
+            self.log_message('"%s %s %s" %s %s', self.command, path, self.request_version, str(code), str(size))
+        else:
+            super().log_request(code, size)
 
     def send_error_text(self, status: int, message: str) -> None:
         self.send_bytes(status, "text/plain; charset=utf-8", message.encode("utf-8"))
@@ -295,13 +220,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_bytes(200, "application/json; charset=utf-8", b'{"status":"ok"}')
             return
         if parsed.path in ("/", "/index.html"):
-            dashboard = self.runtime.snapshot()[0] if self.runtime else self.dashboard
-            self.send_bytes(200, "text/html; charset=utf-8", dashboard)
+            self.send_dashboard()
             return
         if parsed.path == "/api/status":
             status = self.runtime.status_provider() if self.runtime else {}
             body = json.dumps(status, ensure_ascii=False, default=str).encode("utf-8")
             self.send_bytes(200, "application/json; charset=utf-8", body)
+            return
+        if parsed.path == "/api/dashboard" and self.runtime is not None:
+            self.serve_dashboard_query(parse_qs(parsed.query, keep_blank_values=True))
+            return
+        detail_prefix = "/api/dashboard/detail/"
+        if parsed.path.startswith(detail_prefix) and self.runtime is not None:
+            self.serve_dashboard_detail(unquote(parsed.path[len(detail_prefix):]), parse_qs(parsed.query))
             return
         if parsed.path == "/favicon.ico":
             self.send_response(204)
@@ -314,18 +245,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error_text(404, "찾을 수 없습니다.")
 
     def serve_image(self, row_id: str, query: dict[str, list[str]]) -> None:
-        image_keys = self.runtime.snapshot()[1] if self.runtime else self.image_keys
-        reference = image_keys.get(row_id)
+        reference = self.runtime.image_reference(row_id) if self.runtime else self.image_keys.get(row_id)
         if not reference:
             self.send_error_text(404, "이 시도의 이미지 경로를 찾을 수 없습니다.")
             return
         try:
             store = self.runtime.image_store if self.runtime else self.image_store
-            encrypted = (
-                store.read_location(reference)
-                if isinstance(reference, BackupLocation)
-                else store.read(reference)
-            )
+            if isinstance(reference, BackupLocation):
+                encrypted = store.read_location(reference)
+            else:
+                location = store.find_location(reference) if self.runtime else store.location_for(reference)
+                encrypted = store.read_location(location) if location is not None else None
             if encrypted is None:
                 self.send_error_text(404, "백업 폴더에서 이미지를 찾을 수 없습니다.")
                 return
@@ -383,7 +313,11 @@ def main() -> None:
     runtime = DashboardRuntime(args.backup_dir, records)
     server = create_server(args.host, args.port, runtime)
     print(f"Shadow dashboard: http://{args.host}:{args.port}")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        runtime.close()
 
 
 if __name__ == "__main__":

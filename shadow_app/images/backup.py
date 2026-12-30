@@ -793,7 +793,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     argParser.add_argument("--aws-region", default=os.environ.get("AWS_REGION"), help="AWS 리전")
     argParser.add_argument("--aws-access-key", default=os.environ.get("AWS_ACCESS_KEY"), help="AWS access key (미지정 시 기본 자격증명 체인/instance role 사용)")
     argParser.add_argument("--aws-secret-key", default=os.environ.get("AWS_SECRET_KEY"), help="AWS secret key")
-    argParser.add_argument("--prefixes", default=os.environ.get("PREFIXES", ""), help="쉼표구분 prefix 목록 (미지정 또는 빈 값이면 전체)")
+    argParser.add_argument("--prefixes", default=os.environ.get("PREFIXES", "").strip() or "shadow",
+                           help="쉼표 구분 prefix 목록 (기본: shadow, --prefixes ''를 지정하면 전체)")
     argParser.add_argument("--out", default=os.environ.get("OUT_DIR") or "download", help="저장 경로 (상대경로는 프로젝트 루트 기준, 기본: download)")
     argParser.add_argument("--since", default=None, help="S3 LastModified 하한 (YYYY-MM-DD 또는 ISO-8601)")
     argParser.add_argument("--until", default=None, help="S3 LastModified 상한 (YYYY-MM-DD 또는 ISO-8601)")

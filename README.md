@@ -5,7 +5,7 @@
 ```text
 운영 MySQL ──(SSH bastion, SELECT only)──▶ /data/shadow.db
                                                 │
-S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
+S3 shadow/ ──────(암호화 상태로 백업)────▶ ./data/images
 기존 백업 ./download ──(읽기 전용)───────────────────┘
                                                 │
                                   Shadow dashboard :8765
@@ -18,17 +18,19 @@ S3 전체 prefix ──(암호화 상태로 백업)────▶ ./data/images
 | 작업 | 기본 실행 시점 | 저장 위치 | 실패 시 동작 |
 |---|---|---|---|
 | 이미지 백업 + 운영 DB 동기화 + 임시 SSA 백필 | 매일 03:00 KST | `/data/shadow.db`, 서버 `./data/images` | 기존 데이터로 계속 서비스하고 다음 실행 때 재시도 |
-| 대시보드 | 컨테이너 실행 중 상시 | 메모리에서 HTML 생성 | 최근 정상 데이터 표시 |
+| 대시보드 | 컨테이너 실행 중 상시 | 임시 조회 스냅샷 | 최근 정상 데이터 표시 |
 
 매일 S3 이미지 백업이 끝나면 운영 DB 결과와 고객사 설정을 같은 작업에서 동기화하고, 로컬 이미지와 결과를 다시 연결해 대시보드를 갱신한다. 별도의 1시간 DB 동기화 작업은 없다. DB 결과는 원본 `id`를 키로 upsert한다. 마지막 성공 `created_at`보다 기본 30분 앞에서 다시 읽으므로 겹친 범위는 중복되지 않고 늦게 반영된 행도 보정한다. 고객사명은 `customers`를 조인하고 `ocr_ssa_shadow_configs`를 읽어 고객사별 여섯 신분증의 OFF/OCR/SSA/OCR+SSA 설정을 표시한다. 주민등록증은 `idcard`, 운전면허증은 `driver_license`를 각각 사용하고 전체 실행이 OFF인 고객사의 선택 칩은 회색으로 표시한다. 문서 값 0은 OCR이며 NULL만 OFF다. 설정 동기화에는 ais-kyc V9 문서 컬럼이 필요하고 기존 SQLite 컬럼은 자동 추가한다. 설정 행이 없는 고객사는 문서별 OFF로 표시된다.
 
+서비스 초기화, 예약 동기화와 `--refresh-once`는 동일한 로컬 DB에 대해 한 번에 하나씩 실행한다. 다른 작업이 진행 중이면 완료될 때까지 기다리고, 수동 동기화는 백업과 DB 동기화가 끝난 뒤 이미지 연결을 갱신한다. SQLite의 이미지 연결 경로는 추가·변경·삭제된 값만 한 트랜잭션으로 반영한다.
+
 신분증 필터·목록·상세는 저장된 요청 경로와 옵션으로 구분한다. `/api/ocr/idcard-driver`의 `request_options`가 JSON 객체이면 `driver_type=true`와 `false` 모두 운전면허증, 키 미포함은 주민등록증이다. 옵션 미수집·잘못된 옵션으로 둘을 구분할 수 없으면 신분증 이름을 빈칸으로 표시하며 별도 필터는 제공하지 않는다. OCR `id_type`, `document_type` 또는 현재 고객사 설정으로 과거 신분증을 추정하지 않는다. 경로가 없는 행은 전체 목록에 —로 남기고 개별 신분증 필터에서 제외한다.
 
-KYC V11의 `request_options`, `provider_calls`도 SQLite에 저장한다. 원격 컬럼이 없는 구버전은 NULL로 읽고 로컬 컬럼은 자동 추가한다. 같은 id/transaction/attempt를 재동기화할 때 미수집 메타데이터가 기존 값을 지우지 않으며 명시적인 `{}`·`[]`는 원본 값을 따른다. 상세 화면은 OCR·SSA 결과 제목 옆에 실제 공급자를 색상 글씨로 표시한다. USEB와 OCR Trust 모두 파란색이며 호출 기록이 없는 과거 데이터에는 공급자 이름을 표시하지 않는다. 별도 호출 내역과 요청 옵션 영역은 표시하지 않는다. eKYC 비교 결과는 추가 SSA가 실행되면 해당 결과이고 아니면 원래 OCR 결과다. 과거 호출 기록과 실제 접속 IP를 추정하지 않는다.
+KYC V11의 `request_options`, `provider_calls`도 SQLite에 저장한다. 원격 컬럼이 없는 구버전은 NULL로 읽고 로컬 컬럼은 자동 추가한다. 같은 id/transaction/attempt를 재동기화할 때 미수집 메타데이터가 기존 값을 지우지 않으며 명시적인 `{}`·`[]`는 원본 값을 따른다. 상세 화면은 OCR·SSA 결과 제목 옆에 실제 공급자와 저장된 호출 호스트를 `OCR Trust(ocr-trust-prod-fkr1)`, `USEB(lb1)`처럼 표시한다. 호스트의 `.useb.co.kr` 접미사는 생략하며 주소가 미수집이면 공급자만 표시한다. USEB와 OCR Trust 모두 파란색이며 호출 기록이 없는 과거 데이터에는 공급자 이름을 표시하지 않는다. 별도 호출 내역과 요청 옵션 영역은 표시하지 않는다. eKYC 비교 결과는 추가 SSA가 실행되면 해당 결과이고 아니면 원래 OCR 결과다. 공급자와 주소 모두 그 비교 결과에 해당하는 호출 기록을 따르며, 과거 호출 기록과 실제 접속 IP를 추정하지 않는다.
 
 OCR provider 구분은 JSON 내부 키의 camelCase/snake_case 형태를 추정하지 않고 운영 DB의 `ekyc_result`, `shadow_result` 컬럼을 그대로 따른다. 각 응답의 `data` 또는 `content`에서는 두 표기법을 모두 지원한다. 이름은 값이 있는 `user_name`/`userName`을 우선 사용하고, 없으면 `user_name_eng`/`userNameEng`를 상세 표시와 비교 집계에 사용한다. 필드 일치율의 양쪽 값 존재 건수는 `null`, 누락, 빈 문자열, 공백 문자열을 제외하고 두 결과에 실제 값이 모두 있는 행만 집계한다. 양쪽 provider에 OCR 데이터가 존재하는 요청에서 특정 필드만 한쪽에 있으면 해당 필드를 불일치로 표시한다. 한 provider의 비교 대상 OCR 필드가 모두 비어 있거나 양쪽 모두 해당 필드가 비어 있으면 비교 불가로 처리하고 OCR 필드 불일치에서는 제외한다. 요청 상세의 불일치 필드는 문자 단위 차이를 eKYC와 Shadow 색상으로 나누어 강조하며, 한쪽 값이 비어 있으면 `값 없음`으로 표시한다.
 
-S3 백업은 `PREFIXES`가 비어 있으면 전체 객체를 대상으로 하며 암호화된 객체를 그대로 보관한다. DB 동기화와 이미지 백업 후 앱은 `data/images`와 기존 `download`를 검색한다. Shadow 객체 파일명 속 `transaction_id`, `attempt_id`가 결과 행과 모두 일치할 때 실제 파일 또는 ZIP 멤버 위치를 SQLite의 `local_image_path`에 저장한다. Shadow 이미지가 없으면 transaction에 결과가 한 건뿐이고 같은 transaction의 `id_crop` 객체도 한 개뿐인 경우에만 crop 이미지를 대체 연결한다. attempt를 특정할 수 없는 다중 요청 transaction에는 crop을 연결하지 않는다. 이미지 위치가 있는 결과만 대시보드 집계와 목록에 포함된다. 상세 화면의 이미지 보기와 다운로드 요청에서만 메모리로 복호화하고 평문 파일은 서버 디스크에 쓰지 않는다.
+통합 앱의 S3 백업은 `shadow/` 객체를 암호화된 상태로 보관한다. DB 동기화와 이미지 백업 후 앱은 `data/images`와 기존 `download`를 검색한다. Shadow 객체 파일명 속 `transaction_id`, `attempt_id`가 결과 행과 모두 일치할 때 실제 파일 또는 ZIP 멤버 위치를 SQLite의 `local_image_path`에 저장한다. Shadow 이미지가 없으면 같은 고객사와 transaction에 결과가 한 건, 백업된 `id_card` 객체가 한 개일 때 해당 제출 사진을 상세 화면에 표시한다. 대시보드는 SQLite에 저장된 모든 결과를 집계와 목록에 포함한다. 상세 화면은 연결된 이미지를 보여주거나 `이미지 없음`을 표시한다. 이미지는 보기와 다운로드 요청에서 메모리로 복호화한다.
 
 ## 테스트 서버 배포
 
@@ -88,7 +90,7 @@ curl http://127.0.0.1:8765/healthz
 curl http://127.0.0.1:8765/api/status
 ```
 
-`/api/status`의 결과 수와 최신 결과 시각은 로컬 이미지가 연결되어 실제 대시보드에 표시되는 결과를 기준으로 한다. DB 동기화와 S3 백업의 최근 상태도 함께 나온다. 대시보드 화면에는 표시 대상 결과 수와 최신 결과 시각만 간단히 표시한다. 브라우저에서는 `http://테스트서버:8765/`로 접속한다. 앱 자체 로그인은 없으므로 사내망에서만 포트를 허용한다.
+`/api/status`는 로컬 이미지가 연결된 결과 수와 최신 시각, DB 동기화와 S3 백업의 최근 상태를 제공한다. 대시보드 상단은 `/api/dashboard`의 전체 결과 수와 최신 시각을 표시한다. 브라우저에서는 `http://테스트서버:8765/`로 접속한다. 앱 자체 로그인은 없으므로 사내망에서만 포트를 허용한다.
 
 중지와 재시작:
 
@@ -147,7 +149,7 @@ data/
 {customerId}/{transactionId}/shadow_{customerId}_{transactionId}_{fileId}.enc
 ```
 
-새 백업은 서버의 `./data/images`에 저장한다. 기존 `./download`는 컨테이너의 `/legacy-images`에 읽기 전용으로 연결하고, 대시보드는 두 경로를 함께 재귀 검색한다. 과거 버전이 만든 `{customerId}/unknown/...` 경로와 하위 폴더로 옮긴 ZIP, ZIP 내부에 상위 폴더가 한 단계 더 붙은 백업도 함께 찾는다. 이미지 색인은 앱 시작 시 한 번 만들고, 이후에는 매일 03:00 통합 작업 또는 `--refresh-once` 수동 통합 작업에서 이미지 백업·DB 동기화와 함께 갱신한다. 대시보드 조회와 이미지 열기 요청은 백업 폴더를 다시 검색하지 않는다.
+새 백업은 서버의 `./data/images`에 저장한다. 기존 `./download`는 컨테이너의 `/legacy-images`에 읽기 전용으로 연결하고, 대시보드는 두 경로를 함께 재귀 검색한다. 과거 버전이 만든 `{customerId}/unknown/...` 경로와 하위 폴더로 옮긴 ZIP, ZIP 내부에 상위 폴더가 한 단계 더 붙은 백업도 함께 찾는다. 이미지 색인은 `/data/image-index.sqlite3`에 저장한다. 앱 시작 및 매일 03:00 통합 작업, `--refresh-once` 실행 시 새로 생성되거나 변경된 백업의 색인만 갱신하고 삭제된 파일의 색인은 제거한다. 대시보드 조회와 이미지 열기 요청은 백업 폴더를 다시 검색하지 않는다. 이미지 연결을 완료한 결과는 한 행씩 변환해 임시 SQLite 조회 스냅샷에 목록·통계 인덱스와 압축 상세 결과를 저장한다. 갱신이 완료되면 조회 스냅샷을 교체한다. 브라우저는 가벼운 HTML과 `/api/dashboard`의 조회 조건별 통계 및 50/100/200건 목록을 받고, 상세 보기에서 `/api/dashboard/detail/{id}`로 해당 결과 하나만 조회한다. 기존 날짜·고객사·신분증 필터는 전체 선택 범위의 통계를 계산하고 목록 전용 필터 및 검색은 페이지 건수에 적용한다.
 
 ## 장애 확인
 
@@ -165,8 +167,8 @@ python3 -m py_compile shadow_app/*.py shadow_app/*/*.py
 CSV로 정적 HTML을 만들거나 기존 CSV 서버를 실행하는 방법은 [대시보드 문서](shadow_app/dashboard/README.md)에 남겨 두었다. S3 백업 도구는 통합 앱에서 one-shot subprocess로 실행하며, 독립 실행도 가능하다.
 
 ```bash
-python3 shadow_app/images/backup.py --out ./data/images
-python3 shadow_app/images/backup.py --dry-run --limit 3
+python3 shadow_app/images/backup.py --out ./data/images --prefixes shadow
+python3 shadow_app/images/backup.py --prefixes shadow --dry-run --limit 3
 ```
 
 ## Shadow 이름 누락 1회성 보정

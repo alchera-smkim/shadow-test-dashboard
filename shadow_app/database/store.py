@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from shadow_app.responses import fill_missing_names, set_ssa_fields, fill_missing_ocr
 from shadow_app.contracts import DOCUMENTS
@@ -208,29 +209,73 @@ class LocalStore:
             )
         return len(values)
 
-    def list_results(self, with_images_only: bool = False) -> list[dict]:
+    def iter_results(self, with_images_only: bool = False) -> Iterator[dict]:
         where = " WHERE local_image_path IS NOT NULL" if with_images_only else ""
-        with self.connect() as db:
-            rows = db.execute(
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA temp_store=FILE")
+            for row in db.execute(
                 f"SELECT {','.join(RESULT_COLUMNS)},local_image_path "
                 f"FROM shadow_results{where} ORDER BY created_at,id"
-            ).fetchall()
-        return [dict(row) for row in rows]
+            ):
+                yield dict(row)
+
+    def list_results(self, with_images_only: bool = False) -> list[dict]:
+        return list(self.iter_results(with_images_only))
+
+    def iter_image_candidates(self) -> Iterator[dict]:
+        """Read image identifiers and transaction cardinality without loading OCR responses."""
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA temp_store=FILE")
+            for row in db.execute("""
+                SELECT id, s3_image_url, transaction_id, attempt_id, customer_id,
+                       COUNT(*) OVER (
+                           PARTITION BY COALESCE(NULLIF(customer_id, ''), '미상'),
+                                        COALESCE(transaction_id, '')
+                       ) AS transaction_count
+                FROM shadow_results
+                ORDER BY created_at, id
+            """):
+                yield dict(row)
 
     def replace_image_paths(self, paths_by_id: Mapping[str, str]) -> int:
         """Replace the complete local-image association snapshot atomically."""
-        values = [
-            (self._text(path), self._text(row_id))
+        values = (
+            (self._text(row_id), self._text(path))
             for row_id, path in paths_by_id.items()
             if row_id and path
-        ]
-        with self.connect() as db:
-            db.execute("UPDATE shadow_results SET local_image_path=NULL")
+        )
+        with closing(self.connect()) as db, db:
+            # Stage the replacement on disk before taking the main DB write lock.
+            db.execute("PRAGMA temp_store=FILE")
+            db.execute("""
+                CREATE TEMP TABLE image_paths (
+                    id TEXT PRIMARY KEY,
+                    path TEXT NOT NULL
+                ) WITHOUT ROWID
+            """)
             db.executemany(
-                "UPDATE shadow_results SET local_image_path=? WHERE id=?",
+                "INSERT INTO image_paths(id,path) VALUES(?,?) "
+                "ON CONFLICT(id) DO UPDATE SET path=excluded.path",
                 values,
             )
-        return len(values)
+            db.commit()
+
+            # Keep existing links in place unless the new snapshot differs.
+            # Both updates commit together, including links to removed files.
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""
+                UPDATE shadow_results SET local_image_path=image_paths.path
+                FROM image_paths
+                WHERE shadow_results.id=image_paths.id
+                  AND shadow_results.local_image_path IS NOT image_paths.path
+            """)
+            db.execute("""
+                UPDATE shadow_results SET local_image_path=NULL
+                WHERE local_image_path IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM image_paths WHERE image_paths.id=shadow_results.id
+                )
+            """)
+        return sum(1 for row_id, path in paths_by_id.items() if row_id and path)
 
     def count_results(self) -> int:
         with self.connect() as db:
